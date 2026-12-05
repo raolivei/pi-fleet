@@ -1,59 +1,49 @@
 # OpenClaw Deployment
 
-Personal AI assistant powered by OpenClaw on eldertree. Uses a **local-first** model chain — a large model on the Mac primary, a small cluster-local model as fallback, then free cloud providers — plus Elder for cluster ops, code, and GitHub.
+## December 4 recovery configuration
 
-## Model chain (local-first, with on-demand cloud escalation)
+The active chat path uses the native Ollama transport for `ollama-tailscale` at the Mac's Tailscale
+endpoint (no `/v1` suffix), Qwen for agent turns, and Nemotron Nano 4B for
+compaction. Model parameters explicitly request a 65,536-token context and
+disable thinking. Output budgets are bounded in the provider definitions.
+`configmap.yaml` is authoritative for the current route.
 
-Configured in [`configmap.yaml`](configmap.yaml) under `agents.defaults.model`:
+Scheduled heartbeats are disabled with `agents.defaults.heartbeat.every: "0m"`.
+The December 4 incident produced hourly Telegram failures while the Mac model
+endpoint was unavailable. Runtime `system heartbeat disable` stops the immediate
+cycle but does not replace this persistent configuration.
 
-| Tier | Model | Runs on | Notes |
-| ---- | ----- | ------- | ----- |
-| **primary** | `ollama-tailscale/qwen3.6:35b-mlx` | Mac Ollama, **Tailscale** (`100.97.229.104:11434`) | Verified reachable from the OpenClaw pod. Keep Tailscale running and Ollama listening on the network. |
-| **fallback 1** | `ollama-lan/qwen3.6:35b-mlx`, then `ollama-lan/qwen2.5:32b` | Legacy Mac LAN endpoint (`192.168.2.107:11434`) | Retained fallback entries; this endpoint was unreachable during the November 19 incident. |
-| **fallback 2** | `ollama-cluster/qwen2.5:3b` | Raspberry Pi 5 in-cluster (`ollama-fallback` svc) | 100% local, always-on regardless of the Mac; CPU-only, ~3-6 tok/s |
-| **fallback 3+** | `openrouter/*` (Gemini Flash, Claude Haiku, Llama 4 Scout) | Cloud (OpenRouter free tier) | last resort, fast |
-| _compaction_ | `ollama-tailscale/qwen3.6:35b-mlx` | Mac (Tailscale) | Uses the same reachable endpoint as primary inference. The Pi's measured prefill speed is too slow for large-prompt compaction within the runtime budget. |
+The Mac must be awake, Tailscale connected, and Ollama listening beyond localhost.
+`launchctl setenv OLLAMA_HOST 0.0.0.0:11434` affects newly launched GUI processes;
+quit and reopen the actual Ollama application to apply it. Verify `/api/tags`
+from the gateway pod rather than relying on a localhost test. This launchctl
+setting is session-scoped and must be reapplied after a new login; this change
+does not install another Mac daemon or promise Mac-independent availability.
 
-On November 19, Telegram commands worked but normal turns exhausted retries against
-the unreachable LAN endpoint and the stopped Mac Tailscale connection. The Pi
-fallback then rejected an estimated 27,684-token prompt against its 16,384-token
-context, while compaction tried the unreachable LAN endpoint again. `/new` could
-not fix model connectivity or the baseline prompt size.
+Before repairing a full session, create and verify a private state backup outside
+the source state directory, then retain it on persistent storage. Use normal
+session compaction rather than `--max-lines` truncation or resetting user history.
+Validate an isolated agent turn and compaction before compacting the user session.
 
-For recovery, ensure Tailscale is running on the Mac with DNS overrides disabled
-to preserve corporate DNS (`tailscale up --accept-dns=false`), and verify Ollama
-is listening on port 11434 beyond localhost. Test `/api/tags` from the OpenClaw
-pod before treating a model as available. Tailscale must remain running for both
-normal replies and compaction; this change does not provide an independent Mac.
+Personal AI assistant powered by OpenClaw on Eldertree, with Elder for cluster
+and repository operations. Chat and compaction run on the Mac through the
+native Ollama transport. Automatic paid chat fallbacks remain disabled.
 
-**For genuinely hard investigations** (deep multi-file/log tracing) that need more reasoning than a
-local ~30B model reliably gives: don't change this passive chain. Instead call Elder's
-`elder_best_answer` with `"anthropic"` in `providers` to explicitly escalate to Claude Sonnet 5 (via
-OpenRouter, reuses this same key) — see [`elder` README](https://github.com/raolivei/elder#readme).
-This keeps the default chat path free/local/private and only pays for cloud when you deliberately ask.
+| Task | Model | Context / output budget |
+| --- | --- | --- |
+| Agent turns | `ollama-tailscale/qwen3.6:35b-mlx` | 65,536 / 4,096 tokens |
+| Compaction | `ollama-tailscale/nemotron-3-nano:4b-mlx` | 65,536 / 2,048 tokens |
 
-The **cluster fallback** is deployed by [`ollama-fallback.yaml`](ollama-fallback.yaml): a pinned
-Ollama Deployment (see the pinned version in the manifest), a `local-path`
-PVC for the model, and an ingress NetworkPolicy. The model is pulled on first boot and the pod is
-only `Ready` once `qwen2.5:3b` exists. `OLLAMA_KEEP_ALIVE=30m` keeps it warm so a failover isn't a
-CPU cold-start.
+The smaller compactor is for summarization, not a general autonomous coding
+fallback. Nano's earlier benchmark included stream-finalization recovery, so
+validate actual compaction results rather than assuming equivalent agent quality.
+The Pi-hosted model remains a separate deployment; its 16k context cannot hold
+the full agent prompt and it is not in the automatic chat chain.
 
-> **Context caveat:** The cluster fallback is limited to 16,384 tokens and cannot
-> accommodate the observed full agent prompt. It is not a reliable substitute for
-> the Mac on this workload. The Mac provider advertises 65,536 tokens; verify the
-> actual Ollama context configuration separately before relying on long sessions.
->
-> **Compaction headroom:** `reserveTokens` and `reserveTokensFloor` were retired before
-> OpenClaw 2026.9.5 and must not be reintroduced. The current runtime manages its own
-> compaction headroom. `agents.defaults.contextTokens` was also retired; each configured
-> model's `contextWindow` is now authoritative. We retain safeguard mode and the explicit
-> Mac-hosted compaction model. `keepRecentTokens` is not a replacement for the removed
-> reserve settings because it controls how much recent conversation is preserved.
-
-To change the primary/fallback Mac model, edit both `ollama-lan` and `ollama-tailscale` provider
-entries in `configmap.yaml` (keep them in sync — same model, different `baseUrl`). To change the
-cluster fallback model, edit both the `ollama pull` line in `ollama-fallback.yaml` **and** the
-`ollama-cluster` provider entry in `configmap.yaml`.
+The provider uses `api: "ollama"` and `http://100.97.229.104:11434` without `/v1`.
+`agents.defaults.models` supplies `num_ctx` and `thinking: false` for both models.
+These native parameters control the actual request, while `contextWindow`
+declares the gateway's budget. The Mac must remain available for both tasks.
 
 ## Cluster image releases
 

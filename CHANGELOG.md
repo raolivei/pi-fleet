@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ### Fixed
 
+- **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.
+
 - **Canopy network isolation** — default-deny ingress NetworkPolicy in the `canopy` namespace, with explicit allows: Traefik → frontend/API; `canopy-api` (and its `migrate` init container) → Postgres/Redis; the `observability` exporters → Postgres/Redis. Public access via Cloudflare Tunnel still enters through Traefik and is unchanged (canopy #154).
 - **Ollie and Elder local-only LLM routing (raolivei/ollie#151)** — Remove the OpenRouter cloud key from Ollie's ExternalSecret and core deployment. Point Elder's Ollama at the Mac's Tailscale address with an installed model (`llama3.1:8b`); the LAN IP had no route off-LAN and `qwen2.5:32b` was not pulled. Ollie's direct Ollama fallback now uses the same address instead of `host.docker.internal`, which does not resolve in k3s. The Ollie chart moves to 0.1.2. Bumps `ollie-core` to `v0.6.0`, which routes chat through Elder.
 
