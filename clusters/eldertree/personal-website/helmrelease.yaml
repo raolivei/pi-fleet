@@ -32,6 +32,12 @@ spec:
     components:
       personal-website:
         replicas: 2
+        # Each stable node can host only one replica, so a surge cannot schedule.
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxSurge: 0
+            maxUnavailable: 1
         affinity:
           nodeAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
@@ -53,7 +59,7 @@ spec:
         image:
           repository: ghcr.io/raolivei/personal-website
           tag: v0.2.22 # {"$imagepolicy": "personal-website:personal-website-policy:tag"}
-          pullPolicy: IfNotPresent
+          pullPolicy: Always
         port: 80
         podSecurityContext:
           runAsNonRoot: true
