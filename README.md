@@ -1,6 +1,6 @@
 # Pi Fleet
 
-![K3s](https://img.shields.io/badge/K3s-1.33+-326CE5.svg?logo=kubernetes)
+![K3s](https://img.shields.io/badge/K3s-1.35+-326CE5.svg?logo=kubernetes)
 ![Ansible](https://img.shields.io/badge/Ansible-2.14+-EE0000.svg?logo=ansible)
 ![Terraform](https://img.shields.io/badge/Terraform-1.5+-7B42BC.svg?logo=terraform)
 ![ARM64](https://img.shields.io/badge/arch-ARM64-orange.svg)
@@ -120,7 +120,7 @@ scripts/           # Helper scripts (setup-eldertree.sh, etc.)
 ## Documentation
 
 - **Synthetic / Blackbox HTTP monitoring (why and how on Eldertree):** [docs/OBSERVABILITY_BLACKBOX_AND_SYNTHETIC.md](docs/OBSERVABILITY_BLACKBOX_AND_SYNTHETIC.md)
-- **Retention & NVMe sizing (90d metrics, 30d logs):** [docs/OBSERVABILITY_RETENTION.md](docs/OBSERVABILITY_RETENTION.md)
+- **Retention & NVMe sizing (90d metrics, 30d logs):** [docs/OBSERVABILITY_RETENTION.md](docs/OUTPUTABILITY_RETENTION.md)
 - **Control Center (live topology + health):** [docs/CONTROL_CENTER.md](docs/CONTROL_CENTER.md)
 - **New app routing (LAN end-to-end):** [docs/ONBOARDING_APP_ROUTING.md](docs/ONBOARDING_APP_ROUTING.md)
 - **Grafana dashboard inventory and PromQL source of truth:** [helm/monitoring-stack/DASHBOARDS.md](helm/monitoring-stack/DASHBOARDS.md)
@@ -139,7 +139,7 @@ See [helm/README.md](helm/README.md) for details.
 **Current State:**
 
 - 3-node HA K3s cluster (node-1, node-2, node-3)
-- K3s v1.33.6+k3s1 / v1.34.3+k3s1
+- K3s v1.35.0+k3s1
 - Flux GitOps, cert-manager, BIND9 LAN DNS
 - Monitoring: Prometheus + Grafana
 - Storage: Longhorn (distributed)
@@ -214,6 +214,5 @@ kubectl get helmreleases -A
 
 ## Cleanup
 
-```bash
 terraform destroy
 ```
