@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ### Fixed
 
+- **Ansible playbooks load `group_vars` again (#343)** — `ansible/inventory/group_vars` now links to `ansible/group_vars`. `ansible-playbook` reads `group_vars` only next to the inventory or the playbook, so playbooks that don't load `../group_vars/all.yml` through `vars_files` failed with `'node_2_mgmt_ip' is undefined` and never saw `k3s_version`. Only ad-hoc commands run from `ansible/` loaded it.
+
 - **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.
 
 - **Canopy network isolation** — default-deny ingress NetworkPolicy in the `canopy` namespace, with explicit allows: Traefik → frontend/API; `canopy-api` (and its `migrate` init container) → Postgres/Redis; the `observability` exporters → Postgres/Redis. Public access via Cloudflare Tunnel still enters through Traefik and is unchanged (canopy #154).
