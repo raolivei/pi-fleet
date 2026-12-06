@@ -14,14 +14,7 @@ Personal finance dashboard for Eldertree cluster.
    vault kv put secret/canopy/ghcr-token token="<github-pat>"
    ```
 
-2. **Docker images pushed to GHCR**:
-   ```bash
-   # From canopy repo
-   docker build -t ghcr.io/raolivei/canopy-api:latest -f backend/Dockerfile .
-   docker push ghcr.io/raolivei/canopy-api:latest
-   docker build -t ghcr.io/raolivei/canopy-frontend:latest -f frontend/Dockerfile .
-   docker push ghcr.io/raolivei/canopy-frontend:latest
-   ```
+2. **A released image in GHCR**: canopy builds `canopy-api` and `canopy-frontend` only when a `vX.Y.Z` release tag is pushed. `image-automation.yaml` deploys the newest exact release tag (see DEPLOYMENT.md, "Updating Images").
 
 ### Deploy
 
@@ -70,9 +63,8 @@ kubectl get externalsecrets -n canopy
 kubectl logs -n canopy -l component=api -f
 kubectl logs -n canopy -l component=frontend -f
 
-# Restart after image update
-kubectl rollout restart deployment/canopy-api -n canopy
-kubectl rollout restart deployment/canopy-frontend -n canopy
+# Which release is deployed (Flux image policies)
+flux get images policy -n canopy
 
 # Database access
 kubectl exec -it statefulset/canopy-postgres -n canopy -- psql -U canopy -d canopy

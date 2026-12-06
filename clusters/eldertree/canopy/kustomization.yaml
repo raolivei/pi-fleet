@@ -15,3 +15,6 @@ resources:
   - networkpolicy.yaml
   # Helm-managed app (api, frontend, redis, ingress, middleware)
   - helmrelease.yaml
+  # Release-tag image automation: ImageRepository/ImagePolicy/ImageUpdateAutomation
+  # rewrite the $imagepolicy markers in helmrelease.yaml when canopy pushes vX.Y.Z
+  - image-automation.yaml
