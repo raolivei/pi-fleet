@@ -1,247 +1,502 @@
 ---
 # =============================================================================
-# k3s Upgrade Playbook for Eldertree Cluster
+# K3s rolling upgrade for the Eldertree cluster
 # =============================================================================
-# Performs rolling k3s upgrades on Raspberry Pi nodes (k3s only, no OS updates)
+# Upgrades K3s servers (embedded etcd) one at a time by swapping the binary.
+# The systemd unit, its env file and /etc/rancher/k3s/config.yaml are left
+# alone, so per-node flags survive. node-1, for example, sets
+# `--disable servicelb` in its ExecStart; re-running get.k3s.io without
+# INSTALL_K3S_EXEC would rewrite the unit and silently drop that flag.
 #
-# Features:
-#   - Rolling upgrades (one node at a time) to maintain cluster availability
-#   - Kubernetes drain/uncordon for graceful workload migration
-#   - Uses k3s_version from group_vars/all.yml as target (or override with -e)
-#   - Pre-flight version checks (skip nodes already at target version)
-#   - Respects PodDisruptionBudgets during drain
-#   - Post-upgrade cluster health verification
-#   - No reboot required (k3s upgrade only)
+# Target version: k3s_version in group_vars/all.yml. Bump it in its own PR,
+# or pass -e k3s_target_version=vX.Y.Z+k3sN for a one-off run.
 #
-# Usage:
-#   # Update target version first
-#   # Edit ansible/group_vars/all.yml: k3s_version: "v1.34.5+k3s1"
+# Play 1 checks every targeted server before anything changes:
+#   - k3s.service is active and runs /usr/local/bin/k3s;
+#   - the version change is supported: same minor or the next one, and no
+#     downgrade unless -e k3s_upgrade_allow_downgrade=true (same minor only);
+#   - if every node already runs the target, the run stops here and changes
+#     nothing;
+#   - at least 20% is free under /var/lib/rancher/k3s;
+#   - the controller downloads k3s-arm64 and etcd's etcdctl, both checked
+#     against their published sha256 sums, and installs etcdctl on the nodes;
+#   - every etcd member is a started voter and passes `endpoint health`;
+#   - each server takes an etcd snapshot, copied to the controller (0600 in a
+#     0700 directory: a snapshot contains every Secret in the cluster).
 #
-#   # Dry run (preview changes)
+# Play 2 upgrades one server at a time, and any failure stops the whole run:
+#   cordon (drain only with -e k3s_upgrade_drain=true), keep the old binary,
+#   install the new one and restart k3s. Then wait until the new process is
+#   up, /readyz is ok, the node is Ready at the target kubelet version and
+#   every etcd member is healthy. Then uncordon, run the vault-auto-unseal
+#   CronJob as a Job and wait for one active Vault and no sealed Vault pod.
+#
+# --check downloads and verifies the release on the controller, installs the
+# pinned etcdctl on the nodes (the read-only etcd checks need it) and runs the
+# checks. It takes no snapshot and changes nothing else on the nodes.
+#
+# Usage (from ansible/):
 #   ansible-playbook playbooks/upgrade-k3s.yml --check
-#
-#   # Single node first (recommended)
-#   ansible-playbook playbooks/upgrade-k3s.yml --limit node-1
-#
-#   # Full rolling upgrade (all nodes)
 #   ansible-playbook playbooks/upgrade-k3s.yml
+#   ansible-playbook playbooks/upgrade-k3s.yml --limit node-2,node-3
+#   ansible-playbook playbooks/upgrade-k3s.yml -e k3s_target_version=v1.35.11+k3s1
 #
-#   # Override target version (without editing group_vars)
-#   ansible-playbook playbooks/upgrade-k3s.yml -e k3s_target_version=v1.34.5+k3s1
-#
-# Comparison with security-update.yml:
-#   - security-update.yml: Full rolling update (OS + firmware + k3s + reboot)
-#   - upgrade-k3s.yml: k3s-only rolling upgrade (no OS updates, no reboot)
-#
+# Rollback within a minor version: rerun with the previous version and
+# -e k3s_upgrade_allow_downgrade=true. The replaced binary is also kept in
+# /var/lib/rancher/k3s/binary-backups/. Across a minor version, restore the
+# pre-upgrade snapshot instead (see ansible/README.md).
 # =============================================================================
 
-- name: k3s Rolling Upgrade - Eldertree Cluster
+- name: K3s upgrade - pre-flight checks
   hosts: raspberry_pi
   become: true
-  serial: 1  # Rolling upgrade - one node at a time
-  vars:
-    # Target version - override with -e k3s_target_version=v1.34.5+k3s1
-    # If not specified, uses k3s_version from group_vars/all.yml
-    k3s_target_version: ""
-    # Kubeconfig for kubectl commands
-    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config-eldertree"
-    # kubectl binary path
-    kubectl_bin: kubectl
-    # Drain timeout in seconds
-    drain_timeout: 120
-    # Node ready timeout in seconds
-    node_ready_timeout: 300
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &k3s_upgrade_vars
+    # Target: k3s_version from group_vars/all.yml unless overridden with -e
+    k3s_target_version: "{{ k3s_version }}"
+    k3s_upgrade_arch: arm64
+    k3s_upgrade_bin: /usr/local/bin/k3s
+    k3s_upgrade_node_name: "{{ inventory_hostname }}.eldertree.local"
+    k3s_upgrade_release_url: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_target_version | replace('+', '%2B') }}"
+    # Controller-side download cache
+    k3s_upgrade_cache_dir: "{{ lookup('env', 'HOME') }}/.cache/eldertree/k3s/{{ k3s_target_version }}"
+    # Controller-side copies of the pre-upgrade etcd snapshots
+    k3s_upgrade_snapshot_dir: "{{ lookup('env', 'HOME') }}/eldertree-backups/etcd-snapshots"
+    k3s_upgrade_snapshot_name: "pre-upgrade-{{ k3s_target_version | replace('+', '-') }}"
+    # Node-side copies of the replaced binaries
+    k3s_upgrade_backup_dir: /var/lib/rancher/k3s/binary-backups
+    k3s_upgrade_min_free_percent: 20
+    # Cordon only by default: restarting k3s does not stop running pods
+    k3s_upgrade_drain: false
+    k3s_upgrade_drain_timeout: 300
+    # Pre-stage the system images so the restart does not depend on Docker Hub
+    k3s_upgrade_stage_airgap_images: false
+    k3s_upgrade_allow_downgrade: false
+    k3s_upgrade_vault_gate: true
+    # Each wait after a restart gives up after retries x delay seconds
+    k3s_upgrade_wait_retries: 60
+    k3s_upgrade_wait_delay: 10
+    # etcdctl for the etcd checks: the etcd patch bundled in K3s v1.35.11 and v1.36.7
+    etcdctl_version: v3.6.14
+    etcdctl_bin: /usr/local/bin/etcdctl
+    etcdctl_cache_dir: "{{ lookup('env', 'HOME') }}/.cache/eldertree/etcd/{{ etcdctl_version }}"
+    etcdctl_argv:
+      - "{{ etcdctl_bin }}"
+      - --endpoints=https://127.0.0.1:2379
+      - --cacert=/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt
+      - --cert=/var/lib/rancher/k3s/server/tls/etcd/server-client.crt
+      - --key=/var/lib/rancher/k3s/server/tls/etcd/server-client.key
+      - --command-timeout=10s
 
   tasks:
-    # =========================================================================
-    # Pre-Flight Checks
-    # =========================================================================
-    - name: "Pre-flight: Get current k3s version"
-      shell: k3s --version 2>/dev/null | head -1 || echo "k3s not installed"
-      register: k3s_version_before
+    - name: Check the target version
+      ansible.builtin.assert:
+        that:
+          - k3s_target_version is match('^v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+$')
+        fail_msg: "k3s_target_version '{{ k3s_target_version }}' is not a K3s release tag such as v1.35.11+k3s1."
+        quiet: true
+      run_once: true
+
+    - name: Read the k3s service
+      ansible.builtin.systemd_service:
+        name: k3s
+      register: k3s_unit
+
+    - name: Require an active K3s server that runs {{ k3s_upgrade_bin }}
+      ansible.builtin.assert:
+        that:
+          - k3s_unit.status.ActiveState == 'active'
+          - ('path=' ~ k3s_upgrade_bin ~ ' ;') in (k3s_unit.status.ExecStart | default(''))
+        fail_msg: >-
+          k3s.service on {{ inventory_hostname }} is {{ k3s_unit.status.ActiveState }} and starts
+          '{{ k3s_unit.status.ExecStart | default('nothing') }}'. This playbook upgrades running K3s
+          servers whose unit starts {{ k3s_upgrade_bin }}. It does not handle k3s-agent nodes.
+        quiet: true
+
+    - name: Read the installed K3s version
+      ansible.builtin.command:
+        argv: ["{{ k3s_upgrade_bin }}", --version]
+      register: k3s_bin_version
       changed_when: false
-      failed_when: false
+      check_mode: false
 
-    - name: "Pre-flight: Extract version string"
-      shell: k3s --version 2>/dev/null | head -1 | grep -oP 'v[\d.]+\+k3s\d+' || echo "unknown"
-      register: k3s_current_version
+    - name: Read this node from its local API server
+      ansible.builtin.command:
+        argv: ["{{ k3s_upgrade_bin }}", kubectl, get, node, "{{ k3s_upgrade_node_name }}", --output=json]
+      register: k3s_node_json
       changed_when: false
-      failed_when: false
+      check_mode: false
 
-    - name: "Pre-flight: Set effective target version"
-      set_fact:
-        effective_target_version: "{{ k3s_target_version if k3s_target_version else k3s_version }}"
+    - name: Record the installed and running versions
+      ansible.builtin.set_fact:
+        k3s_installed_version: "{{ k3s_bin_version.stdout | regex_search('v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+') }}"
+        k3s_running_version: "{{ (k3s_node_json.stdout | from_json).status.nodeInfo.kubeletVersion }}"
+        k3s_node_was_unschedulable: "{{ (k3s_node_json.stdout | from_json).spec.unschedulable | default(false) | bool }}"
 
-    - name: "Pre-flight: Display upgrade info"
-      debug:
-        msg:
-          - "======================================"
-          - "k3s Upgrade on {{ inventory_hostname }}"
-          - "IP: {{ ansible_host }}"
-          - "Current: {{ k3s_version_before.stdout }}"
-          - "Target:  {{ effective_target_version }}"
-          - "======================================"
+    - name: Refuse unsupported version changes
+      vars:
+        _target_minor: "{{ k3s_target_version.split('.')[1] | int }}"
+        _running_minor: "{{ k3s_running_version.split('.')[1] | int }}"
+        _target_sortable: "{{ k3s_target_version[1:] | replace('+k3s', '.') }}"
+        _running_sortable: "{{ k3s_running_version[1:] | replace('+k3s', '.') }}"
+      ansible.builtin.assert:
+        that:
+          - k3s_running_version is match('^v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+$')
+          - _target_minor | int in [_running_minor | int, _running_minor | int + 1]
+          - >-
+            _target_sortable is version(_running_sortable, '>=')
+            or (k3s_upgrade_allow_downgrade | bool and _target_minor | int == _running_minor | int)
+        fail_msg: >-
+          {{ inventory_hostname }} runs {{ k3s_running_version }}, and moving it to {{ k3s_target_version }}
+          is not supported. Upgrade one minor version at a time. Downgrades are allowed only within the
+          same minor version, with -e k3s_upgrade_allow_downgrade=true.
+        quiet: true
 
-    - name: "Pre-flight: Skip if already at target version"
-      meta: end_host
-      when: effective_target_version in (k3s_current_version.stdout | default(''))
+    - name: Decide whether this node needs the upgrade
+      ansible.builtin.set_fact:
+        k3s_upgrade_needed: "{{ k3s_installed_version != k3s_target_version or k3s_running_version != k3s_target_version }}"
 
-    # =========================================================================
-    # Kubernetes Drain
-    # =========================================================================
-    - name: "Kubernetes: Check if k3s is running"
-      shell: systemctl is-active k3s || systemctl is-active k3s-agent
-      register: k3s_service_status
+    - name: List the nodes that need the upgrade
+      ansible.builtin.set_fact:
+        k3s_upgrade_hosts: >-
+          {{ ansible_play_hosts | map('extract', hostvars) | selectattr('k3s_upgrade_needed')
+             | map(attribute='inventory_hostname') | list }}
+
+    - name: Show the plan for this node
+      ansible.builtin.debug:
+        msg: >-
+          installed {{ k3s_installed_version }}, running {{ k3s_running_version }},
+          target {{ k3s_target_version }}: {{ 'upgrade' if k3s_upgrade_needed | bool else 'already at the target' }}
+
+    - name: Stop here when every node already runs the target
+      ansible.builtin.meta: end_play
+      when: k3s_upgrade_hosts | length == 0
+
+    - name: Read the used space under /var/lib/rancher/k3s
+      ansible.builtin.command:
+        argv: [df, --output=pcent, /var/lib/rancher/k3s]
+      register: k3s_df
       changed_when: false
-      failed_when: false
+      check_mode: false
 
-    - name: "Kubernetes: Get node FQDN"
-      shell: hostname -f
-      register: node_fqdn
-      changed_when: false
+    - name: Require {{ k3s_upgrade_min_free_percent }}% free under /var/lib/rancher/k3s
+      vars:
+        _free_percent: "{{ 100 - (k3s_df.stdout_lines[-1] | trim | replace('%', '') | int) }}"
+      ansible.builtin.assert:
+        that:
+          - _free_percent | int >= k3s_upgrade_min_free_percent | int
+        fail_msg: >-
+          {{ inventory_hostname }} has {{ _free_percent }}% free under /var/lib/rancher/k3s,
+          and the upgrade needs {{ k3s_upgrade_min_free_percent }}%.
+        quiet: true
 
-    - name: "Kubernetes: Drain node (evacuate workloads)"
+    - name: Create the controller download caches
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ k3s_upgrade_cache_dir }}"
+        - "{{ etcdctl_cache_dir }}"
       delegate_to: localhost
       become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} drain {{ node_fqdn.stdout }} \
-          --ignore-daemonsets \
-          --delete-emptydir-data \
-          --force \
-          --timeout={{ drain_timeout }}s || true
-      when: k3s_service_status.rc == 0
-      register: drain_result
-      failed_when: false
+      run_once: true
+      check_mode: false
 
-    - name: "Kubernetes: Display drain result"
-      debug:
-        msg: "Node drained: {{ 'success' if drain_result.rc == 0 else 'skipped or failed (continuing)' }}"
-      when: k3s_service_status.rc == 0
-
-    # =========================================================================
-    # k3s Upgrade
-    # =========================================================================
-    - name: "k3s: Determine service name"
-      set_fact:
-        k3s_service_name: "{{ 'k3s' if k3s_service_status.stdout == 'active' else 'k3s-agent' }}"
-      when: k3s_service_status.rc == 0
-
-    - name: "k3s: Stop service"
-      systemd:
-        name: "{{ k3s_service_name }}"
-        state: stopped
-      when: k3s_service_status.rc == 0
-      failed_when: false
-
-    - name: "k3s: Download and install {{ effective_target_version }}"
-      shell: |
-        curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="{{ effective_target_version }}" sh -
-      register: k3s_install
-      when: k3s_service_status.rc == 0
-
-    - name: "k3s: Ensure service is started"
-      systemd:
-        name: "{{ k3s_service_name }}"
-        state: started
-        enabled: true
-      when: k3s_service_status.rc == 0
-
-    # =========================================================================
-    # Post-Upgrade Verification
-    # =========================================================================
-    - name: "Verify: Wait for k3s to be ready"
-      shell: |
-        for i in $(seq 1 30); do
-          if systemctl is-active k3s >/dev/null 2>&1 || systemctl is-active k3s-agent >/dev/null 2>&1; then
-            echo "k3s is active"
-            exit 0
-          fi
-          sleep 5
-        done
-        echo "k3s not ready after 150s"
-        exit 1
-      register: k3s_ready
-      changed_when: false
-      when: k3s_service_status.rc == 0
-      failed_when: false
-
-    - name: "Verify: Get new k3s version"
-      shell: k3s --version 2>/dev/null | head -1 || echo "unknown"
-      register: k3s_version_after
-      changed_when: false
-
-    - name: "Verify: Display upgrade result"
-      debug:
-        msg:
-          - "======================================"
-          - "Upgrade Complete: {{ inventory_hostname }}"
-          - "Before: {{ k3s_version_before.stdout }}"
-          - "After:  {{ k3s_version_after.stdout }}"
-          - "======================================"
-
-    # =========================================================================
-    # Kubernetes Uncordon
-    # =========================================================================
-    - name: "Kubernetes: Uncordon node (re-enable scheduling)"
+    - name: Download K3s {{ k3s_target_version }} and check its sha256
+      ansible.builtin.get_url:
+        url: "{{ k3s_upgrade_release_url }}/{{ item }}"
+        dest: "{{ k3s_upgrade_cache_dir }}/{{ item }}"
+        checksum: "sha256:{{ k3s_upgrade_release_url }}/sha256sum-{{ k3s_upgrade_arch }}.txt"
+        mode: "0644"
+      loop: >-
+        {{ ['k3s-' ~ k3s_upgrade_arch]
+           + (['k3s-airgap-images-' ~ k3s_upgrade_arch ~ '.tar.zst'] if k3s_upgrade_stage_airgap_images | bool else []) }}
       delegate_to: localhost
       become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} uncordon {{ node_fqdn.stdout }} || true
-      when: k3s_service_status.rc == 0
-      register: uncordon_result
-      failed_when: false
+      run_once: true
+      check_mode: false
 
-    - name: "Kubernetes: Display uncordon result"
-      debug:
-        msg: "Node uncordoned: {{ 'success' if uncordon_result.rc == 0 else 'skipped or failed' }}"
-      when: k3s_service_status.rc == 0
-
-    # =========================================================================
-    # Wait for Cluster Health
-    # =========================================================================
-    - name: "Cluster: Wait for node to be Ready"
+    - name: Download etcd {{ etcdctl_version }} and check its sha256
+      ansible.builtin.get_url:
+        url: "https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
+        dest: "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
+        checksum: "sha256:https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/SHA256SUMS"
+        mode: "0644"
       delegate_to: localhost
       become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} wait --for=condition=Ready \
-          node/{{ node_fqdn.stdout }} --timeout={{ node_ready_timeout }}s
-      register: node_ready
-      when: k3s_service_status.rc == 0
-      failed_when: false
-      retries: 3
-      delay: 10
+      run_once: true
+      check_mode: false
 
-    - name: "Cluster: Display final node status"
+    - name: Extract etcdctl on the controller
+      ansible.builtin.command:
+        argv:
+          - tar
+          - -xzf
+          - "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
+          - -C
+          - "{{ etcdctl_cache_dir }}"
+          - --strip-components=1
+          - "etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}/etcdctl"
+        creates: "{{ etcdctl_cache_dir }}/etcdctl"
       delegate_to: localhost
       become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} get node {{ node_fqdn.stdout }} -o wide
-      register: node_status
+      run_once: true
+      check_mode: false
+
+    - name: Install etcdctl {{ etcdctl_version }} for the etcd checks
+      ansible.builtin.copy:
+        src: "{{ etcdctl_cache_dir }}/etcdctl"
+        dest: "{{ etcdctl_bin }}"
+        owner: root
+        group: root
+        mode: "0755"
+      check_mode: false
+
+    - name: Check etcd before changing anything
+      ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml
+
+    - name: Snapshot etcd and copy the snapshot to the controller
+      when: not ansible_check_mode
+      block:
+        - name: Take a pre-upgrade etcd snapshot
+          ansible.builtin.command:
+            argv: ["{{ k3s_upgrade_bin }}", etcd-snapshot, save, --name, "{{ k3s_upgrade_snapshot_name }}"]
+          changed_when: true
+
+        - name: Find the snapshot
+          ansible.builtin.find:
+            paths: /var/lib/rancher/k3s/server/db/snapshots
+            patterns: "{{ k3s_upgrade_snapshot_name }}-*"
+          register: k3s_snapshot_files
+          failed_when: k3s_snapshot_files.matched == 0
+
+        - name: Create the controller snapshot directory, readable by its owner only
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0700"
+          loop:
+            - "{{ k3s_upgrade_snapshot_dir }}"
+            - "{{ k3s_upgrade_snapshot_dir }}/{{ inventory_hostname }}"
+          delegate_to: localhost
+          become: false
+
+        - name: Copy the snapshot to the controller
+          ansible.builtin.fetch:
+            src: "{{ (k3s_snapshot_files.files | sort(attribute='mtime') | last).path }}"
+            dest: "{{ k3s_upgrade_snapshot_dir }}/{{ inventory_hostname }}/"
+            flat: true
+          register: k3s_snapshot_fetch
+
+        - name: Make the copied snapshot readable by its owner only
+          ansible.builtin.file:
+            path: "{{ k3s_snapshot_fetch.dest }}"
+            mode: "0600"
+          delegate_to: localhost
+          become: false
+
+- name: K3s upgrade - one server at a time
+  hosts: raspberry_pi
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars: *k3s_upgrade_vars
+
+  tasks:
+    - name: Skip nodes that already run the target
+      ansible.builtin.meta: end_host
+      when: not (k3s_upgrade_needed | default(false) | bool)
+
+    - name: Remember the running k3s process
+      ansible.builtin.systemd_service:
+        name: k3s
+      register: k3s_unit_before
+
+    - name: Cordon the node
+      ansible.builtin.command:
+        argv: ["{{ k3s_upgrade_bin }}", kubectl, cordon, "{{ k3s_upgrade_node_name }}"]
+      changed_when: true
+      when: not (k3s_node_was_unschedulable | bool)
+
+    - name: Drain the node
+      ansible.builtin.command:
+        argv:
+          - "{{ k3s_upgrade_bin }}"
+          - kubectl
+          - drain
+          - "{{ k3s_upgrade_node_name }}"
+          - --ignore-daemonsets
+          - --delete-emptydir-data
+          - --timeout={{ k3s_upgrade_drain_timeout }}s
+      changed_when: true
+      when: k3s_upgrade_drain | bool
+
+    - name: Create the directory for replaced binaries
+      ansible.builtin.file:
+        path: "{{ k3s_upgrade_backup_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    # Skipped under --check, where the directory above is not created.
+    - name: Keep the current binary for rollback
+      ansible.builtin.copy:
+        src: "{{ k3s_upgrade_bin }}"
+        dest: "{{ k3s_upgrade_backup_dir }}/k3s-{{ k3s_installed_version }}"
+        remote_src: true
+        force: false
+        owner: root
+        group: root
+        mode: "0755"
+      when: not ansible_check_mode
+
+    - name: Stage the K3s airgap images
+      when: k3s_upgrade_stage_airgap_images | bool
+      block:
+        - name: Create the K3s image import directory
+          ansible.builtin.file:
+            path: /var/lib/rancher/k3s/agent/images
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Copy the airgap images for {{ k3s_target_version }}
+          ansible.builtin.copy:
+            src: "{{ k3s_upgrade_cache_dir }}/k3s-airgap-images-{{ k3s_upgrade_arch }}.tar.zst"
+            dest: "/var/lib/rancher/k3s/agent/images/k3s-airgap-images-{{ k3s_upgrade_arch }}.tar.zst"
+            owner: root
+            group: root
+            mode: "0644"
+          when: not ansible_check_mode
+
+    - name: Install K3s {{ k3s_target_version }}
+      ansible.builtin.copy:
+        src: "{{ k3s_upgrade_cache_dir }}/k3s-{{ k3s_upgrade_arch }}"
+        dest: "{{ k3s_upgrade_bin }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Check that the installed binary is {{ k3s_target_version }}
+      ansible.builtin.command:
+        argv: ["{{ k3s_upgrade_bin }}", --version]
+      register: k3s_new_bin_version
       changed_when: false
-      when: k3s_service_status.rc == 0
-      failed_when: false
+      failed_when: k3s_new_bin_version.rc != 0 or k3s_target_version not in k3s_new_bin_version.stdout
+      when: not ansible_check_mode
 
-    - name: "Cluster: Show node status"
-      debug:
-        msg: "{{ node_status.stdout_lines | default(['Node status unknown']) }}"
-      when: k3s_service_status.rc == 0
-
-  # ===========================================================================
-  # Handlers
-  # ===========================================================================
-  handlers:
-    - name: restart k3s
-      systemd:
+    - name: Restart k3s
+      ansible.builtin.systemd_service:
         name: k3s
         state: restarted
-      failed_when: false
+        no_block: true
 
-    - name: restart k3s-agent
-      systemd:
-        name: k3s-agent
-        state: restarted
-      failed_when: false
+    - name: Wait for the node and the cluster to recover
+      when: not ansible_check_mode
+      block:
+        - name: Wait for the new k3s process to report ready
+          ansible.builtin.systemd_service:
+            name: k3s
+          register: k3s_unit_after
+          until:
+            - k3s_unit_after.status.MainPID != k3s_unit_before.status.MainPID
+            - k3s_unit_after.status.ActiveState == 'active'
+          retries: "{{ k3s_upgrade_wait_retries }}"
+          delay: "{{ k3s_upgrade_wait_delay }}"
+
+        - name: Wait for the local API server to be ready
+          ansible.builtin.command:
+            argv: ["{{ k3s_upgrade_bin }}", kubectl, get, --raw=/readyz]
+          register: k3s_readyz
+          changed_when: false
+          until: k3s_readyz.rc == 0 and k3s_readyz.stdout == 'ok'
+          retries: "{{ k3s_upgrade_wait_retries }}"
+          delay: "{{ k3s_upgrade_wait_delay }}"
+
+        - name: Wait for the node to be Ready at {{ k3s_target_version }}
+          ansible.builtin.command:
+            argv:
+              - "{{ k3s_upgrade_bin }}"
+              - kubectl
+              - get
+              - node
+              - "{{ k3s_upgrade_node_name }}"
+              - '--output=jsonpath={.status.nodeInfo.kubeletVersion} {.status.conditions[?(@.type=="Ready")].status}'
+          register: k3s_node_state
+          changed_when: false
+          until: k3s_node_state.stdout == k3s_target_version ~ ' True'
+          retries: "{{ k3s_upgrade_wait_retries }}"
+          delay: "{{ k3s_upgrade_wait_delay }}"
+
+        - name: Check etcd after the restart
+          ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml
+          vars:
+            etcd_health_retries: 12
+
+        - name: Uncordon the node
+          ansible.builtin.command:
+            argv: ["{{ k3s_upgrade_bin }}", kubectl, uncordon, "{{ k3s_upgrade_node_name }}"]
+          changed_when: true
+          when: not (k3s_node_was_unschedulable | bool)
+
+        - name: Check Vault
+          when: k3s_upgrade_vault_gate | bool
+          block:
+            - name: Name the auto-unseal Job
+              ansible.builtin.set_fact:
+                k3s_upgrade_unseal_job: "k3s-upgrade-unseal-{{ inventory_hostname }}-{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+
+            # The Job pod only runs on node-tier=stable nodes, which is why the
+            # node is uncordoned before this step.
+            - name: Run the vault-auto-unseal CronJob now
+              ansible.builtin.command:
+                argv:
+                  - "{{ k3s_upgrade_bin }}"
+                  - kubectl
+                  - --namespace=vault
+                  - create
+                  - job
+                  - --from=cronjob/vault-auto-unseal
+                  - "{{ k3s_upgrade_unseal_job }}"
+              changed_when: true
+
+            - name: Wait for the auto-unseal Job to complete
+              ansible.builtin.command:
+                argv:
+                  - "{{ k3s_upgrade_bin }}"
+                  - kubectl
+                  - --namespace=vault
+                  - wait
+                  - --for=condition=complete
+                  - --timeout=300s
+                  - "job/{{ k3s_upgrade_unseal_job }}"
+              changed_when: false
+
+            - name: Wait for one active Vault and no sealed Vault pod
+              ansible.builtin.command:
+                argv:
+                  - "{{ k3s_upgrade_bin }}"
+                  - kubectl
+                  - --namespace=vault
+                  - get
+                  - pods
+                  - --selector=app.kubernetes.io/name=vault,component=server
+                  # yamllint disable-line rule:line-length
+                  - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}{"\n"}{end}'
+              register: k3s_vault_pods
+              changed_when: false
+              until:
+                - k3s_vault_pods.stdout_lines | length > 0
+                - k3s_vault_pods.stdout_lines | select('search', '=true/false$') | list | length == 1
+                - k3s_vault_pods.stdout_lines | reject('search', '=(true|false)/false$') | list | length == 0
+              retries: 18
+              delay: 10
+
+        - name: Show the result
+          ansible.builtin.debug:
+            msg: "{{ k3s_upgrade_node_name }} runs {{ k3s_target_version }}"

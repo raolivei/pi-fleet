@@ -1,0 +1,48 @@
+---
+# Fails unless every etcd member is a started voter and passes
+# `etcdctl endpoint health`. Runs on a K3s server as root and needs
+# `etcdctl_argv` from upgrade-k3s.yml. Set etcd_health_retries to wait for
+# the cluster instead of failing on the first unhealthy answer.
+- name: List the etcd members
+  ansible.builtin.command:
+    argv: "{{ etcdctl_argv + ['member', 'list', '--write-out=json'] }}"
+  register: k3s_etcd_members
+  changed_when: false
+  check_mode: false
+  until: k3s_etcd_members.rc == 0
+  retries: "{{ etcd_health_retries | default(0) }}"
+  delay: 5
+
+- name: Require every etcd member to be a started voter
+  vars:
+    _members: "{{ (k3s_etcd_members.stdout | from_json).members | default([]) }}"
+  ansible.builtin.assert:
+    that:
+      - _members | length > 0
+      - _members | map(attribute='name', default='') | select('equalto', '') | list | length == 0
+      - _members | selectattr('isLearner', 'defined') | selectattr('isLearner') | list | length == 0
+    fail_msg: >-
+      etcd has a member that has not started or is still a learner:
+      {{ _members | map(attribute='name', default='(not started)') | list }}
+    quiet: true
+
+- name: Check the health of every etcd member
+  ansible.builtin.command:
+    argv: "{{ etcdctl_argv + ['endpoint', 'health', '--cluster', '--write-out=table'] }}"
+  register: k3s_etcd_health
+  changed_when: false
+  check_mode: false
+  until: k3s_etcd_health.rc == 0
+  retries: "{{ etcd_health_retries | default(0) }}"
+  delay: 5
+
+- name: Read the etcd member status
+  ansible.builtin.command:
+    argv: "{{ etcdctl_argv + ['endpoint', 'status', '--cluster', '--write-out=table'] }}"
+  register: k3s_etcd_status
+  changed_when: false
+  check_mode: false
+
+- name: Show the etcd member status
+  ansible.builtin.debug:
+    msg: "{{ k3s_etcd_status.stdout_lines }}"
