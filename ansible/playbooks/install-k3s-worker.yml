@@ -3,13 +3,25 @@
   hosts: raspberry_pi
   become: true
   vars:
-    k3s_version: "" # Empty for latest, or specify like "v1.28.5+k3s1"
     k3s_token: "" # Required - node token from control plane
     k3s_server_url: "https://node-1.eldertree.local:6443" # Control plane URL (FQDN) - will fallback to IP if DNS fails
     k3s_server_ip: "192.168.2.86" # Control plane IP as fallback
     k3s_install_k9s: false # k9s not needed on worker nodes
 
   tasks:
+    # k3s_version comes from group_vars/all.yml. An empty value would make
+    # get.k3s.io install whatever K3s release is newest.
+    - name: Require a pinned K3s version
+      ansible.builtin.assert:
+        that:
+          - k3s_version is defined
+          - k3s_version is match('^v1[.][0-9]+[.][0-9]+[+]k3s[0-9]+$')
+        fail_msg: >-
+          k3s_version must be a K3s release tag such as v1.36.7+k3s1, set in group_vars/all.yml.
+          Got '{{ k3s_version | default('') }}'.
+        quiet: true
+      run_once: true
+
     # =========================================================================
     # Check k3s installation status
     # =========================================================================
@@ -45,168 +57,19 @@
       when: k3s_token == "" and not (k3s_already_installed | default(false))
 
     # =========================================================================
-    # System Prerequisites - Cgroup Configuration
+    # System Prerequisites - kernel command line for cgroup v2
     # =========================================================================
-    - name: Detect boot device (SD card or NVMe)
-      shell: |
-        ROOT_DEV=$(df / | tail -1 | awk '{print $1}')
-        if echo "$ROOT_DEV" | grep -q "mmcblk"; then
-          echo "sd"
-        elif echo "$ROOT_DEV" | grep -q "nvme"; then
-          echo "nvme"
-        else
-          echo "unknown"
-        fi
-      register: boot_device
-      changed_when: false
+    - name: Keep the kernel command line K3s needs
+      ansible.builtin.include_tasks: tasks/k3s-boot-cmdline.yml
 
-    - name: Find boot partition and cmdline.txt location
-      shell: |
-        ROOT_DEV=$(df / | tail -1 | awk '{print $1}')
-        if echo "$ROOT_DEV" | grep -q "mmcblk0p2"; then
-          # SD card boot - standard location
-          echo "/boot/firmware/cmdline.txt"
-        elif echo "$ROOT_DEV" | grep -q "nvme0n1p2"; then
-          # NVMe boot - need to mount boot partition
-          mkdir -p /mnt/nvme-boot
-          mount /dev/nvme0n1p1 /mnt/nvme-boot 2>/dev/null || true
-          echo "/mnt/nvme-boot/cmdline.txt"
-        else
-          # Fallback to standard location
-          echo "/boot/firmware/cmdline.txt"
-        fi
-      register: cmdline_path
-      changed_when: false
-
-    - name: Set fact for cmdline.txt path
-      set_fact:
-        cmdline_file: "{{ cmdline_path.stdout }}"
-      changed_when: false
-
-    - name: Read current cmdline.txt
-      slurp:
-        src: "{{ cmdline_file }}"
-      register: cmdline_content
-      changed_when: false
-      failed_when: false
-
-    - name: Check if cgroup setting exists in cmdline.txt
-      set_fact:
-        cgroup_setting_exists: "{{ cmdline_content.content | b64decode | default('') | regex_search('systemd\\.unified_cgroup_hierarchy=0') is not none }}"
-      changed_when: false
-
-    - name: Check if cgroup setting exists in running kernel
-      shell: cat /proc/cmdline | grep -q 'systemd.unified_cgroup_hierarchy=0' && echo 'yes' || echo 'no'
-      register: cgroup_running_check
-      changed_when: false
-      failed_when: false
-
-    - name: Backup and update cmdline.txt with cgroup setting (safely)
-      shell: |
-        set -e
-        CMDLINE_FILE="{{ cmdline_file }}"
-
-        # Backup current file (if it exists and has content)
-        if [ -f "$CMDLINE_FILE" ] && [ -s "$CMDLINE_FILE" ]; then
-          BACKUP_FILE="${CMDLINE_FILE}.bak.ansible-$(date +%s)"
-          cp "$CMDLINE_FILE" "$BACKUP_FILE"
-        fi
-
-        # Use current kernel cmdline as source of truth (it has all correct parameters)
-        KERNEL_CMDLINE=$(cat /proc/cmdline)
-
-        # Check if cgroup setting already exists in kernel
-        if echo "$KERNEL_CMDLINE" | grep -q "systemd.unified_cgroup_hierarchy=0"; then
-          # Already active, just ensure cmdline.txt matches
-          if [ -f "$CMDLINE_FILE" ]; then
-            echo "$KERNEL_CMDLINE" > "$CMDLINE_FILE"
-          fi
-          echo "Cgroup setting already active in kernel, cmdline.txt synced"
-          exit 0
-        fi
-
-        # Add cgroup setting to kernel cmdline (preserve all existing parameters)
-        NEW_CMDLINE="${KERNEL_CMDLINE} systemd.unified_cgroup_hierarchy=0"
-
-        # Clean up extra spaces
-        NEW_CMDLINE=$(echo "$NEW_CMDLINE" | sed 's/  */ /g' | sed 's/^ //' | sed 's/ $//')
-
-        # Write to cmdline.txt (kernel cmdline is source of truth, so this is safe)
-        echo "$NEW_CMDLINE" > "$CMDLINE_FILE"
-
-        echo "SUCCESS: cmdline.txt updated from kernel cmdline with cgroup setting"
-      register: cmdline_updated
-      changed_when: cmdline_updated.rc == 0 and 'SUCCESS' in cmdline_updated.stdout
-      failed_when: cmdline_updated.rc != 0
-      when: not cgroup_setting_exists | default(false)
-
-    - name: Unmount NVMe boot partition if mounted
-      shell: |
-        if mountpoint -q /mnt/nvme-boot; then
-          umount /mnt/nvme-boot
-          rmdir /mnt/nvme-boot
-        fi
-      changed_when: false
-      failed_when: false
-      when: boot_device.stdout == "nvme"
-
-    - name: Set fact for reboot needed
-      set_fact:
-        reboot_needed: "{{ (cmdline_updated.changed | default(false)) or (cgroup_running_check.stdout | default('no') == 'no') }}"
-      changed_when: false
-
-    - name: Reboot if cmdline.txt was updated or cgroup not active
-      reboot:
-        msg: "Rebooting to apply cgroup configuration"
+    - name: Reboot to load the memory cgroup settings
+      ansible.builtin.reboot:
+        msg: "Rebooting to apply the K3s kernel command line"
         reboot_timeout: 300
-      when: reboot_needed | default(false)
+      when: k3s_boot_cmdline_reboot_needed | bool
 
-    - name: Wait for system to come back online after reboot
-      wait_for_connection:
-        timeout: 300
-      when: reboot_needed | default(false)
-
-    - name: Verify connectivity after reboot
-      block:
-        - name: Test SSH connectivity
-          command: echo "connectivity_test"
-          register: connectivity_test
-          changed_when: false
-
-        - name: Test network connectivity
-          shell: ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1 && echo "ok" || echo "fail"
-          register: network_test
-          changed_when: false
-          failed_when: false
-
-        - name: Fail if connectivity lost after reboot
-          fail:
-            msg: "CRITICAL: Connectivity lost after reboot! Network test: {{ network_test.stdout }}. Check network configuration and SSH access."
-          when: network_test.stdout == "fail"
-      when: reboot_needed | default(false)
-
-    - name: Verify cgroup setting is active after reboot
-      shell: cat /proc/cmdline | grep -q 'systemd.unified_cgroup_hierarchy=0' && echo 'yes' || echo 'no'
-      register: cgroup_verify
-      changed_when: false
-      failed_when: false
-      when: reboot_needed | default(false)
-
-    - name: Verify cgroup setting is active (final check)
-      shell: cat /proc/cmdline | grep -q 'systemd.unified_cgroup_hierarchy=0' && echo 'yes' || echo 'no'
-      register: cgroup_final_check
-      changed_when: false
-      failed_when: false
-
-    - name: Fail if cgroup setting is not active after reboot
-      fail:
-        msg: "Cgroup setting systemd.unified_cgroup_hierarchy=0 is not active in kernel after reboot. Check {{ cmdline_file | default('/boot/firmware/cmdline.txt') }} and ensure the setting is present."
-      when: reboot_needed | default(false) and cgroup_verify.stdout | default('no') == 'no'
-
-    - name: Fail if cgroup setting is not active (general check)
-      fail:
-        msg: "Cgroup setting systemd.unified_cgroup_hierarchy=0 is not active in kernel. A reboot may be required."
-      when: not reboot_needed | default(false) and cgroup_final_check.stdout | default('no') == 'no'
+    - name: Check that the node runs cgroup v2 with the memory controller
+      ansible.builtin.include_tasks: tasks/k3s-cgroup-check.yml
 
     # =========================================================================
     # Install prerequisites

@@ -7,6 +7,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 ### Fixed
 
 - **Ansible playbooks load `group_vars` again (#343)** — `ansible/inventory/group_vars` now links to `ansible/group_vars`. `ansible-playbook` reads `group_vars` only next to the inventory or the playbook, so playbooks that don't load `../group_vars/all.yml` through `vars_files` failed with `'node_2_mgmt_ip' is undefined` and never saw `k3s_version`. Only ad-hoc commands run from `ansible/` loaded it.
+- **K3s installs pinned to `k3s_version` (#343)** — `install-k3s.yml` and `install-k3s-worker.yml` no longer declare a play-level `k3s_version: ""`, which overrode `group_vars` and made get.k3s.io install the newest K3s release. Both now stop unless `k3s_version` is a release tag such as `v1.36.7+k3s1`.
+- **cgroup v1 boot logic removed (#343)** — the install playbooks no longer add `systemd.unified_cgroup_hierarchy=0` to `cmdline.txt` or fail and reboot when it is missing. systemd 257 ignores that switch, and kubelet runs with `failCgroupV1`. A shared task now keeps `cgroup_memory=1 cgroup_enable=memory`, drops the stale switch and checks for cgroup v2 with the memory controller. The new `fix-k3s-boot-cmdline.yml` makes the same edit on running nodes without a reboot; node-2 and node-3 still carry the switch.
 
 - **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.
 

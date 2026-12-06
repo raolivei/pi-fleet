@@ -1,0 +1,53 @@
+---
+# Keeps the kernel command line K3s needs on the Raspberry Pi nodes. Only
+# these tokens in /boot/firmware/cmdline.txt are touched:
+#   - cgroup_memory=1 and cgroup_enable=memory are added when missing. The Pi
+#     firmware passes cgroup_disable=memory, and these turn the memory
+#     controller back on;
+#   - systemd.unified_cgroup_hierarchy=0 is removed. It asked for cgroup v1,
+#     which systemd 257 (Debian 13) ignores and kubelet (failCgroupV1) rejects.
+# The previous file is kept as cmdline.txt.pre-cgroup-v2. Nothing reboots here:
+# k3s_boot_cmdline_reboot_needed is set when the running kernel still lacks
+# the memory cgroup settings, and the caller decides what to do.
+- name: Read the boot command line
+  ansible.builtin.slurp:
+    src: "{{ k3s_boot_cmdline_path | default('/boot/firmware/cmdline.txt') }}"
+  register: k3s_boot_cmdline_file
+
+- name: Read the running kernel command line
+  ansible.builtin.slurp:
+    src: /proc/cmdline
+  register: k3s_proc_cmdline
+
+- name: Work out the boot command line K3s needs
+  vars:
+    _tokens: "{{ (k3s_boot_cmdline_file.content | b64decode).split() }}"
+    _require: [cgroup_memory=1, cgroup_enable=memory]
+    _remove: [systemd.unified_cgroup_hierarchy=0]
+  ansible.builtin.set_fact:
+    k3s_boot_cmdline_old: "{{ _tokens }}"
+    k3s_boot_cmdline_new: "{{ (_tokens | reject('in', _remove) | list) + (_require | reject('in', _tokens) | list) }}"
+    k3s_boot_cmdline_reboot_needed: "{{ _require | reject('in', (k3s_proc_cmdline.content | b64decode).split()) | list | length > 0 }}"
+
+- name: Refuse to edit a file that does not look like a kernel command line
+  ansible.builtin.assert:
+    that:
+      - k3s_boot_cmdline_old | select('match', '^root=') | list | length == 1
+    fail_msg: >-
+      {{ k3s_boot_cmdline_path | default('/boot/firmware/cmdline.txt') }} on {{ inventory_hostname }}
+      does not have exactly one root= parameter, so it is left alone: {{ k3s_boot_cmdline_old | join(' ') }}
+    quiet: true
+
+- name: Keep the previous boot command line
+  ansible.builtin.copy:
+    src: "{{ k3s_boot_cmdline_path | default('/boot/firmware/cmdline.txt') }}"
+    dest: "{{ k3s_boot_cmdline_path | default('/boot/firmware/cmdline.txt') }}.pre-cgroup-v2"
+    remote_src: true
+    force: false
+  when: k3s_boot_cmdline_new != k3s_boot_cmdline_old
+
+- name: Write the boot command line
+  ansible.builtin.copy:
+    content: "{{ k3s_boot_cmdline_new | join(' ') }}\n"
+    dest: "{{ k3s_boot_cmdline_path | default('/boot/firmware/cmdline.txt') }}"
+  when: k3s_boot_cmdline_new != k3s_boot_cmdline_old
