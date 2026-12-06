@@ -6,6 +6,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ### Fixed
 
+- **Ansible playbooks load `group_vars` again (#343)** — `ansible/inventory/group_vars` now links to `ansible/group_vars`. `ansible-playbook` reads `group_vars` only next to the inventory or the playbook, so playbooks that don't load `../group_vars/all.yml` through `vars_files` failed with `'node_2_mgmt_ip' is undefined` and never saw `k3s_version`. Only ad-hoc commands run from `ansible/` loaded it.
+- **K3s installs pinned to `k3s_version` (#343)** — `install-k3s.yml` and `install-k3s-worker.yml` no longer declare a play-level `k3s_version: ""`, which overrode `group_vars` and made get.k3s.io install the newest K3s release. Both now stop unless `k3s_version` is a release tag such as `v1.36.7+k3s1`.
+- **cgroup v1 boot logic removed (#343)** — the install playbooks no longer add `systemd.unified_cgroup_hierarchy=0` to `cmdline.txt` or fail and reboot when it is missing. systemd 257 ignores that switch, and kubelet runs with `failCgroupV1`. A shared task now keeps `cgroup_memory=1 cgroup_enable=memory`, drops the stale switch and checks for cgroup v2 with the memory controller. The new `fix-k3s-boot-cmdline.yml` makes the same edit on running nodes without a reboot; node-2 and node-3 still carry the switch.
+- **`security-update.yml` no longer upgrades K3s (#343)** — by default it re-ran get.k3s.io, so a routine OS patch run moved the cluster to the newest K3s release. The K3s block, its `skip_k3s_upgrade` and `k3s_target_version` options and the unused K3s handlers are gone. Passing those options now fails with a pointer to `upgrade-k3s.yml`.
+- **`disable-k3s-servicelb.yml` writes `config.yaml` (#343)** — it sets `disable: servicelb` in `/etc/rancher/k3s/config.yaml` instead of editing the systemd unit with `sed`, restarts K3s one node at a time and waits for `/readyz`. node-2 and node-3 already have the setting. On node-1 the flag also stays in the unit, which is harmless.
+
 - **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.
 
 - **Canopy network isolation** — default-deny ingress NetworkPolicy in the `canopy` namespace, with explicit allows: Traefik → frontend/API; `canopy-api` (and its `migrate` init container) → Postgres/Redis; the `observability` exporters → Postgres/Redis. Public access via Cloudflare Tunnel still enters through Traefik and is unchanged (canopy #154).
@@ -41,6 +47,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 - **BRAPI API key wired from Vault** — `externalsecret.yaml`: syncs `secret/openclaw/brapi.api-key` → k8s secret key `BRAPI_API_KEY`. `helmrelease.yaml`: injects `BRAPI_API_KEY` env var into the OpenClaw pod (`optional: true` so the pod starts even if the ExternalSecret hasn't synced yet).
 
 ### Changed
+
+- **Hardened `upgrade-k3s.yml` (#343)** — K3s servers are now upgraded by swapping a sha256-verified `k3s-arm64` binary instead of re-running get.k3s.io, which rewrote the systemd unit and would have dropped node-1's `--disable servicelb` flag. Before touching any node, the playbook checks that the version change is supported (one minor at a time), that 20% of the disk is free and that every etcd member is a healthy voter, using a pinned, checksum-verified `etcdctl` v3.6.14. It then snapshots etcd on each server and copies the snapshots to the controller. Nodes are upgraded one at a time and only cordoned by default (drain is behind `k3s_upgrade_drain`). Any failure stops the run. Each node must come back with `/readyz` ok, Ready at the target kubelet version, every etcd member healthy, and every running Vault pod Ready and unsealed, with one active, before the next node starts. Usage and rollback are in `ansible/README.md`.
 
 - **Dormant self-hosted CI scale sets** — omit Canopy, Nima and Pitanga from the active ARC Kustomization while retaining their manifests for re-enabling. This removes three idle listeners and their 150m CPU/192Mi memory reservations without modifying application deployments or GitHub-hosted checks.
 
