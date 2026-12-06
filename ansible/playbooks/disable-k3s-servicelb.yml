@@ -1,39 +1,43 @@
 ---
-# Disable K3s ServiceLB to allow kube-vip to manage LoadBalancer services
+# Disable K3s ServiceLB so kube-vip is the only LoadBalancer controller.
+# Apply control-plane nodes serially to preserve etcd/API availability.
 - name: Disable K3s ServiceLB
   hosts: raspberry_pi
   become: true
   serial: 1
   tasks:
-    - name: Check if servicelb is already disabled
-      shell: grep -q '\--disable servicelb' /etc/systemd/system/k3s.service
-      register: servicelb_check
-      failed_when: false
+    - name: Disable ServiceLB in the supported K3s config file
+      ansible.builtin.lineinfile:
+        path: /etc/rancher/k3s/config.yaml
+        regexp: '^disable:\s*servicelb\s*$'
+        line: 'disable: servicelb'
+        insertafter: EOF
+        backup: true
+      register: k3s_config
+      notify: Restart k3s
+
+    - name: Apply the K3s restart before checking readiness
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for the local Kubernetes API to become ready
+      ansible.builtin.command:
+        argv:
+          - k3s
+          - kubectl
+          - get
+          - --raw=/readyz
+      register: k3s_ready
       changed_when: false
+      until:
+        - k3s_ready.rc == 0
+        - k3s_ready.stdout == 'ok'
+      retries: 40
+      delay: 3
+      when: k3s_config.changed
 
-    - name: Backup k3s service file
-      copy:
-        src: /etc/systemd/system/k3s.service
-        dest: /etc/systemd/system/k3s.service.backup
-        remote_src: true
-      when: servicelb_check.rc != 0
-
-    - name: Add --disable servicelb flag
-      shell: |
-        sed -i.bak '/^ExecStart=/ s/$/ --disable servicelb/' /etc/systemd/system/k3s.service
-      when: servicelb_check.rc != 0
-      register: service_modified
-
-    - name: Reload systemd and restart k3s
-      systemd:
+  handlers:
+    - name: Restart k3s
+      ansible.builtin.systemd:
         name: k3s
         state: restarted
         daemon_reload: true
-      when: service_modified.changed
-
-    - name: Wait for k3s API
-      wait_for:
-        port: 6443
-        delay: 10
-        timeout: 120
-      when: service_modified.changed
