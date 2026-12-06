@@ -29,7 +29,8 @@
 #   install the new one and restart k3s. Then wait until the new process is
 #   up, /readyz is ok, the node is Ready at the target kubelet version and
 #   every etcd member is healthy. Then uncordon, run the vault-auto-unseal
-#   CronJob as a Job and wait for one active Vault and no sealed Vault pod.
+#   CronJob as a Job and wait until every running Vault pod is Ready and
+#   unsealed, with one active.
 #
 # --check downloads and verifies the release on the controller, installs the
 # pinned etcdctl on the nodes (the read-only etcd checks need it) and runs the
@@ -488,7 +489,12 @@
                   Job {{ k3s_upgrade_unseal_job }}
                   {{ 'succeeded' if k3s_unseal_job_status.stdout.startswith('1') else 'failed; the Vault check decides' }}
 
-            - name: Wait for one active Vault and no sealed Vault pod
+            # The vault-active and vault-sealed labels are only as fresh as the
+            # pod's last update: a pod on a node that stopped reporting keeps
+            # phase Running and its old labels. Kubernetes marks such a pod
+            # not Ready, so readiness is checked too. An unsealed standby is
+            # Ready; a sealed pod is not.
+            - name: Wait until every running Vault pod is Ready and unsealed, with one active
               ansible.builtin.command:
                 argv:
                   - "{{ k3s_upgrade_bin }}"
@@ -498,13 +504,13 @@
                   - pods
                   - --selector=app.kubernetes.io/name=vault,component=server
                   # yamllint disable-line rule:line-length
-                  - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}{"\n"}{end}'
+                  - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}/{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
               register: k3s_vault_pods
               changed_when: false
               until:
                 - k3s_vault_pods.stdout_lines | length > 0
-                - k3s_vault_pods.stdout_lines | select('search', '=true/false$') | list | length == 1
-                - k3s_vault_pods.stdout_lines | reject('search', '=(true|false)/false$') | list | length == 0
+                - k3s_vault_pods.stdout_lines | select('search', '=true/false/True$') | list | length == 1
+                - k3s_vault_pods.stdout_lines | reject('search', '=(true|false)/false/True$') | list | length == 0
               retries: 18
               delay: 10
 
