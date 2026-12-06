@@ -9,9 +9,11 @@
 #   - Kubernetes drain/uncordon for graceful workload migration
 #   - Full OS upgrade (apt upgrade)
 #   - Raspberry Pi firmware/EEPROM updates
-#   - k3s upgrade to latest stable version
 #   - Safe reboot with connectivity verification
 #   - Pre-flight checks (disk space, node health)
+#
+# K3s itself is not upgraded here. Use playbooks/upgrade-k3s.yml, which is
+# pinned to k3s_version in group_vars/all.yml and gates on etcd health.
 #
 # Usage:
 #   # Dry run (preview changes)
@@ -23,17 +25,8 @@
 #   # Single node only
 #   ansible-playbook playbooks/security-update.yml --limit node-3
 #
-#   # Skip k3s upgrade
-#   ansible-playbook playbooks/security-update.yml -e skip_k3s_upgrade=true
-#
 #   # Skip reboot
 #   ansible-playbook playbooks/security-update.yml -e skip_reboot=true
-#
-#   # Specific k3s version
-#   ansible-playbook playbooks/security-update.yml -e k3s_target_version=v1.34.3+k3s1
-#
-#   # Only upgrade k3s (skip OS updates, skip reboot)
-#   ansible-playbook playbooks/security-update.yml -e skip_reboot=true --tags k3s
 #
 # =============================================================================
 
@@ -46,12 +39,8 @@
     min_disk_space_mb: 1024
     # Timeout for reboot wait (in seconds)
     reboot_timeout: 300
-    # Skip k3s upgrade if set to true
-    skip_k3s_upgrade: false
     # Skip reboot if set to true
     skip_reboot: false
-    # Target k3s version (empty = latest stable)
-    k3s_target_version: ""
     # kubectl path (on control node)
     kubectl_bin: kubectl
     # kubeconfig path
@@ -61,6 +50,17 @@
     # =========================================================================
     # Pre-Flight Checks
     # =========================================================================
+    - name: "Pre-flight: Refuse the removed K3s upgrade options"
+      ansible.builtin.assert:
+        that:
+          - k3s_target_version is not defined
+          - skip_k3s_upgrade is not defined or skip_k3s_upgrade | bool
+        fail_msg: >-
+          security-update.yml no longer upgrades K3s. Drop k3s_target_version and skip_k3s_upgrade,
+          and upgrade K3s with playbooks/upgrade-k3s.yml.
+        quiet: true
+      run_once: true
+
     - name: "Pre-flight: Display update start message"
       debug:
         msg:
@@ -199,39 +199,6 @@
       failed_when: false
 
     # =========================================================================
-    # k3s Upgrade (Optional)
-    # =========================================================================
-    - name: "k3s: Upgrade k3s to latest stable"
-      block:
-        - name: "k3s: Stop k3s service"
-          systemd:
-            name: "{{ 'k3s' if k3s_service_status.stdout == 'active' else 'k3s-agent' }}"
-            state: stopped
-          when: k3s_service_status.rc == 0
-          failed_when: false
-
-        - name: "k3s: Download and install k3s {{ k3s_target_version | default('latest') }}"
-          shell: |
-            curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_START=true {{ 'INSTALL_K3S_VERSION=' + k3s_target_version if k3s_target_version else '' }} sh -
-          register: k3s_install
-          when: k3s_service_status.rc == 0
-
-        - name: "k3s: Get new k3s version"
-          shell: k3s --version 2>/dev/null | head -1 || echo "unknown"
-          register: k3s_version_after
-          changed_when: false
-          when: k3s_service_status.rc == 0
-
-        - name: "k3s: Display upgrade result"
-          debug:
-            msg:
-              - "k3s before: {{ k3s_version_before.stdout }}"
-              - "k3s after: {{ k3s_version_after.stdout | default('N/A') }}"
-          when: k3s_service_status.rc == 0
-
-      when: not (skip_k3s_upgrade | bool)
-
-    # =========================================================================
     # System Cleanup
     # =========================================================================
     - name: "Cleanup: Remove unused packages"
@@ -309,7 +276,7 @@
           - "Update Complete on {{ inventory_hostname }}"
           - "======================================"
           - "Kernel: {{ kernel_before.stdout }} → {{ kernel_after.stdout }}"
-          - "k3s: {{ k3s_version_before.stdout }} → {{ k3s_version_after.stdout | default('unchanged') }}"
+          - "k3s: {{ k3s_version_before.stdout }} (not changed by this playbook)"
           - "Rebooted: {{ reboot_result.changed | default(false) }}"
           - "======================================"
 
@@ -359,19 +326,3 @@
       debug:
         msg: "{{ node_ready.stdout_lines | default(['Node status unknown']) }}"
       when: k3s_service_status.rc == 0
-
-  # ===========================================================================
-  # Handlers
-  # ===========================================================================
-  handlers:
-    - name: restart k3s
-      systemd:
-        name: k3s
-        state: restarted
-      failed_when: false
-
-    - name: restart k3s-agent
-      systemd:
-        name: k3s-agent
-        state: restarted
-      failed_when: false
