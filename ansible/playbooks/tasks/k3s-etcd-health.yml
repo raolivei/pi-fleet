@@ -1,7 +1,8 @@
 ---
 # Fails unless every etcd member is a started voter and passes
 # `etcdctl endpoint health`. Runs on a K3s server as root and needs
-# `etcdctl_argv` from upgrade-k3s.yml. Set etcd_health_retries to wait for
+# `etcdctl_argv` from group_vars/all.yml and the etcdctl that
+# tasks/etcdctl-install.yml installs. Set etcd_health_retries to wait for
 # the cluster instead of failing on the first unhealthy answer.
 - name: List the etcd members
   ansible.builtin.command:

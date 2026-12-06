@@ -1,56 +1,99 @@
 ---
 # =============================================================================
-# Security Update Playbook for Eldertree Cluster
+# Rolling OS and firmware update for the Eldertree cluster
 # =============================================================================
-# Performs rolling security updates on Raspberry Pi nodes running k3s
+# Upgrades the Debian packages and the Raspberry Pi EEPROM on the K3s servers,
+# one node at a time, and reboots a node when the update needs it. Every node
+# is a K3s server with an embedded etcd member, so a reboot takes one etcd
+# member down. The next node is touched only once that member is back and
+# healthy: with three members, at most one is ever down.
 #
-# Features:
-#   - Rolling updates (one node at a time) to maintain cluster availability
-#   - Kubernetes drain/uncordon for graceful workload migration
-#   - Full OS upgrade (apt upgrade)
-#   - Raspberry Pi firmware/EEPROM updates
-#   - Safe reboot with connectivity verification
-#   - Pre-flight checks (disk space, node health)
+# Every check runs on the node itself, with `k3s kubectl` and with etcdctl
+# against 127.0.0.1. The kube-vip VIP drops when etcd loses quorum, so it
+# can't be trusted to report on etcd.
 #
 # K3s itself is not upgraded here. Use playbooks/upgrade-k3s.yml, which is
-# pinned to k3s_version in group_vars/all.yml and gates on etcd health.
+# pinned to k3s_version in group_vars/all.yml.
 #
-# Usage:
-#   # Dry run (preview changes)
+# Play 1 checks every targeted node before anything changes:
+#   - the removed K3s options (k3s_target_version, skip_k3s_upgrade) are unset;
+#   - k3s.service is active and runs /usr/local/bin/k3s;
+#   - at least min_disk_space_mb MB is free on /;
+#   - the controller downloads etcd's etcdctl, checks its sha256 and installs
+#     it on the nodes (tasks/etcdctl-install.yml);
+#   - every etcd member is a started voter and passes `endpoint health`.
+#
+# Play 2 updates one node at a time, and any failure stops the whole run:
+#   1. Before touching the node, check that:
+#      - every etcd member is a started, healthy voter;
+#      - etcd has at least three members, so one reboot keeps quorum
+#        (-e security_update_allow_quorum_loss=true accepts fewer);
+#      - every running Vault pod is Ready and unsealed, with one active
+#        (-e security_update_vault_gate=false skips both Vault checks).
+#   2. Cordon the node. It is drained only with -e security_update_drain=true,
+#      and a drain that fails or times out stops the run.
+#   3. apt dist-upgrade, stage any EEPROM update, clean up.
+#   4. Reboot if /var/run/reboot-required exists, unless -e skip_reboot=true.
+#   5. Wait for k3s.service, /readyz, the node Ready since this boot and every
+#      etcd member healthy. A wait that runs out stops the run.
+#   6. Uncordon the node. After a reboot, run the vault-auto-unseal CronJob as a
+#      Job and wait until every running Vault pod is Ready and unsealed, with
+#      one active.
+# A node that was already cordoned before the run stays cordoned.
+#
+# --check installs the pinned etcdctl on the nodes (the read-only etcd checks
+# need it) and runs every read-only check. apt only simulates the upgrade;
+# nothing is cordoned, drained, upgraded or rebooted.
+#
+# Usage (from ansible/):
 #   ansible-playbook playbooks/security-update.yml --check
-#
-#   # Full rolling update (all nodes)
 #   ansible-playbook playbooks/security-update.yml
-#
-#   # Single node only
 #   ansible-playbook playbooks/security-update.yml --limit node-3
-#
-#   # Skip reboot
 #   ansible-playbook playbooks/security-update.yml -e skip_reboot=true
-#
 # =============================================================================
 
-- name: Security Update - Rolling Update for Eldertree Cluster
+- name: Security update - pre-flight checks
   hosts: raspberry_pi
   become: true
-  serial: 1  # Rolling update - one node at a time
-  vars:
-    # Minimum free disk space required (in MB)
+  gather_facts: false
+  any_errors_fatal: true
+  vars: &security_update_vars
+    # Minimum free space on /, in MB
     min_disk_space_mb: 1024
-    # Timeout for reboot wait (in seconds)
+    # How long the reboot may take, in seconds
     reboot_timeout: 300
-    # Skip reboot if set to true
+    # Install the updates but leave a required reboot for later
     skip_reboot: false
-    # kubectl path (on control node)
-    kubectl_bin: kubectl
-    # kubeconfig path
-    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config-eldertree"
+    security_update_k3s_bin: /usr/local/bin/k3s
+    security_update_node_name: "{{ inventory_hostname }}.eldertree.local"
+    # Cordon only by default. A drain moves the evicted pods onto the other
+    # nodes and stops the run when a PodDisruptionBudget blocks it.
+    security_update_drain: false
+    security_update_drain_timeout: 300
+    # With fewer than three etcd members, every reboot loses quorum and takes
+    # the Kubernetes API down until the node is back
+    security_update_allow_quorum_loss: false
+    security_update_vault_gate: true
+    # Each wait after the update gives up after retries x delay seconds
+    security_update_wait_retries: 60
+    security_update_wait_delay: 10
+    # One line per running Vault pod: name=<vault-active>/<vault-sealed>/<Ready>.
+    # The labels are only as fresh as the pod's last update: a pod on a node
+    # that stopped reporting keeps phase Running and its old labels, but
+    # Kubernetes marks it not Ready. An unsealed standby is Ready; a sealed
+    # pod is not. Same check as the Vault gate in upgrade-k3s.yml.
+    security_update_vault_pods_argv:
+      - "{{ security_update_k3s_bin }}"
+      - kubectl
+      - --namespace=vault
+      - get
+      - pods
+      - --selector=app.kubernetes.io/name=vault,component=server
+      # yamllint disable-line rule:line-length
+      - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}/{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
 
   tasks:
-    # =========================================================================
-    # Pre-Flight Checks
-    # =========================================================================
-    - name: "Pre-flight: Refuse the removed K3s upgrade options"
+    - name: Refuse the removed K3s upgrade options
       ansible.builtin.assert:
         that:
           - k3s_target_version is not defined
@@ -61,174 +104,207 @@
         quiet: true
       run_once: true
 
-    - name: "Pre-flight: Display update start message"
-      debug:
-        msg:
-          - "======================================"
-          - "Starting Security Update on {{ inventory_hostname }}"
-          - "IP: {{ ansible_host }}"
-          - "======================================"
+    - name: Read the k3s service
+      ansible.builtin.systemd_service:
+        name: k3s
+      register: k3s_unit
 
-    - name: "Pre-flight: Check available disk space"
-      shell: df -m / | tail -1 | awk '{print $4}'
-      register: disk_space
+    - name: Require an active K3s server that runs {{ security_update_k3s_bin }}
+      ansible.builtin.assert:
+        that:
+          - k3s_unit.status.ActiveState == 'active'
+          - ('path=' ~ security_update_k3s_bin ~ ' ;') in (k3s_unit.status.ExecStart | default(''))
+        fail_msg: >-
+          k3s.service on {{ inventory_hostname }} is {{ k3s_unit.status.ActiveState }} and starts
+          '{{ k3s_unit.status.ExecStart | default('nothing') }}'. This playbook checks etcd and the node on each
+          K3s server it updates. Leave a node that runs no K3s server out with --limit.
+        quiet: true
+
+    - name: Read the free space on /
+      ansible.builtin.command:
+        argv: [df, --output=avail, --block-size=1M, /]
+      register: update_df
       changed_when: false
+      check_mode: false
 
-    - name: "Pre-flight: Fail if insufficient disk space"
-      fail:
-        msg: |
-          INSUFFICIENT DISK SPACE on {{ inventory_hostname }}!
-          Available: {{ disk_space.stdout }}MB
-          Required: {{ min_disk_space_mb }}MB
-          Please free up disk space before proceeding.
-      when: disk_space.stdout | int < min_disk_space_mb
+    - name: Require {{ min_disk_space_mb }} MB free on /
+      vars:
+        _free_mb: "{{ update_df.stdout_lines[-1] | trim | int }}"
+      ansible.builtin.assert:
+        that:
+          - _free_mb | int >= min_disk_space_mb | int
+        fail_msg: "{{ inventory_hostname }} has {{ _free_mb }} MB free on /, and the update needs {{ min_disk_space_mb }} MB."
+        quiet: true
 
-    - name: "Pre-flight: Display disk space"
-      debug:
-        msg: "Disk space available: {{ disk_space.stdout }}MB (minimum: {{ min_disk_space_mb }}MB)"
+    - name: Install etcdctl for the etcd checks
+      ansible.builtin.include_tasks: tasks/etcdctl-install.yml
 
-    - name: "Pre-flight: Get current kernel version"
-      shell: uname -r
-      register: kernel_before
+    - name: Check etcd from every server
+      ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml
+
+- name: Security update - one node at a time
+  hosts: raspberry_pi
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars: *security_update_vars
+
+  tasks:
+    # =========================================================================
+    # Gates before touching the node
+    # =========================================================================
+    - name: Check etcd before touching the node
+      ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml
+
+    - name: Require enough etcd members to keep quorum through one reboot
+      vars:
+        _members: "{{ (k3s_etcd_members.stdout | from_json).members }}"
+      ansible.builtin.assert:
+        that:
+          - _members | length >= 3 or security_update_allow_quorum_loss | bool
+        fail_msg: >-
+          etcd has {{ _members | length }} members ({{ _members | map(attribute='name') | join(', ') }}).
+          Rebooting one of them loses quorum, which takes the Kubernetes API and the VIP down until it is back.
+          Pass -e security_update_allow_quorum_loss=true to accept that.
+        quiet: true
+
+    - name: Check Vault before touching the node
+      when: security_update_vault_gate | bool
+      block:
+        - name: Read the Vault server pods
+          ansible.builtin.command:
+            argv: "{{ security_update_vault_pods_argv }}"
+          register: update_vault_before
+          changed_when: false
+          check_mode: false
+
+        - name: Require every running Vault pod to be Ready and unsealed, with one active
+          ansible.builtin.assert:
+            that:
+              - update_vault_before.stdout_lines | length > 0
+              - update_vault_before.stdout_lines | select('search', '=true/false/True$') | list | length == 1
+              - update_vault_before.stdout_lines | reject('search', '=(true|false)/false/True$') | list | length == 0
+            fail_msg: >-
+              Vault is not healthy (pod=active/sealed/Ready: {{ update_vault_before.stdout_lines | join(', ') }}).
+              Taking another Vault pod down now can leave Vault without a raft quorum. Get every Vault pod
+              Ready and unsealed first, or pass -e security_update_vault_gate=false.
+            quiet: true
+
+    - name: Read this node from its local API server
+      ansible.builtin.command:
+        argv: ["{{ security_update_k3s_bin }}", kubectl, get, node, "{{ security_update_node_name }}", --output=json]
+      register: update_node_json
       changed_when: false
+      check_mode: false
 
-    - name: "Pre-flight: Get current k3s version"
-      shell: k3s --version 2>/dev/null | head -1 || echo "k3s not installed"
-      register: k3s_version_before
-      changed_when: false
-      failed_when: false
-
-    - name: "Pre-flight: Display current versions"
-      debug:
-        msg:
-          - "Kernel: {{ kernel_before.stdout }}"
-          - "k3s: {{ k3s_version_before.stdout }}"
+    - name: Remember whether the node was already cordoned
+      ansible.builtin.set_fact:
+        update_node_was_unschedulable: "{{ (update_node_json.stdout | from_json).spec.unschedulable | default(false) | bool }}"
 
     # =========================================================================
-    # Kubernetes Drain (if k3s is running)
+    # Cordon (drain on request)
     # =========================================================================
-    - name: "Kubernetes: Check if k3s is running"
-      shell: systemctl is-active k3s || systemctl is-active k3s-agent
-      register: k3s_service_status
+    - name: Cordon the node
+      ansible.builtin.command:
+        argv: ["{{ security_update_k3s_bin }}", kubectl, cordon, "{{ security_update_node_name }}"]
+      changed_when: true
+      when: not (update_node_was_unschedulable | bool)
+
+    - name: Drain the node
+      ansible.builtin.command:
+        argv:
+          - "{{ security_update_k3s_bin }}"
+          - kubectl
+          - drain
+          - "{{ security_update_node_name }}"
+          - --ignore-daemonsets
+          - --delete-emptydir-data
+          - --timeout={{ security_update_drain_timeout }}s
+      changed_when: true
+      when: security_update_drain | bool
+
+    # =========================================================================
+    # OS and firmware updates
+    # =========================================================================
+    - name: Read the running kernel
+      ansible.builtin.command:
+        argv: [uname, -r]
+      register: update_kernel_before
       changed_when: false
-      failed_when: false
+      check_mode: false
 
-    - name: "Kubernetes: Get node FQDN"
-      shell: hostname -f
-      register: node_fqdn
-      changed_when: false
+    - name: Update the apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 0
 
-    - name: "Kubernetes: Drain node (evacuate workloads)"
-      delegate_to: localhost
-      become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} drain {{ node_fqdn.stdout }} \
-          --ignore-daemonsets \
-          --delete-emptydir-data \
-          --force \
-          --timeout=120s || true
-      when: k3s_service_status.rc == 0
-      register: drain_result
-      failed_when: false
-
-    - name: "Kubernetes: Display drain result"
-      debug:
-        msg: "Node drained: {{ 'success' if drain_result.rc == 0 else 'skipped or failed (continuing)' }}"
-      when: k3s_service_status.rc == 0
-
-    # =========================================================================
-    # OS Security Updates
-    # =========================================================================
-    - name: "OS Update: Update apt cache"
-      apt:
-        update_cache: yes
-        cache_valid_time: 0  # Force refresh
-
-    - name: "OS Update: Perform full system upgrade"
-      apt:
+    - name: Upgrade every package (dist-upgrade)
+      ansible.builtin.apt:
         upgrade: dist
-        autoremove: yes
-        autoclean: yes
-      register: apt_upgrade
+        autoremove: true
+        autoclean: true
+      register: update_apt
       environment:
         DEBIAN_FRONTEND: noninteractive
 
-    - name: "OS Update: Display upgrade summary"
-      debug:
-        msg: "Packages upgraded: {{ apt_upgrade.changed }}"
-
-    - name: "OS Update: Install security-related packages"
-      apt:
+    - name: Install the unattended-upgrades tools and rpi-eeprom
+      ansible.builtin.apt:
         name:
           - unattended-upgrades
           - apt-listchanges
+          - rpi-eeprom
         state: present
 
-    # =========================================================================
-    # Raspberry Pi Firmware/EEPROM Updates
-    # =========================================================================
-    - name: "Firmware: Check if rpi-eeprom package is available"
-      shell: dpkg -l | grep -q rpi-eeprom && echo "installed" || echo "not-installed"
-      register: rpi_eeprom_check
+    # The firmware steps are best effort: their output is shown, and a
+    # failure does not stop the run.
+    - name: Check for an EEPROM update
+      ansible.builtin.command:
+        argv: [rpi-eeprom-update]
+      register: update_eeprom
       changed_when: false
       failed_when: false
+      check_mode: false
 
-    - name: "Firmware: Install rpi-eeprom package"
-      apt:
-        name: rpi-eeprom
-        state: present
-      when: rpi_eeprom_check.stdout == "not-installed"
+    - name: Show the EEPROM status
+      ansible.builtin.debug:
+        msg: "{{ (update_eeprom.stdout_lines | default([])) + (update_eeprom.stderr_lines | default([])) or update_eeprom.msg | default('') }}"
+
+    # rpi-eeprom-update exits 1 when an update is available. -a stages it for
+    # the next boot.
+    - name: Stage the EEPROM update for the next boot
+      ansible.builtin.command:
+        argv: [rpi-eeprom-update, -a]
+      register: update_eeprom_apply
+      changed_when: update_eeprom_apply.rc == 0
       failed_when: false
+      when: update_eeprom.rc == 1
 
-    - name: "Firmware: Check for EEPROM updates"
-      shell: rpi-eeprom-update 2>/dev/null || echo "EEPROM update not available"
-      register: eeprom_status
-      changed_when: false
-      failed_when: false
+    - name: Remove unused packages
+      ansible.builtin.apt:
+        autoremove: true
+        purge: true
 
-    - name: "Firmware: Display EEPROM status"
-      debug:
-        msg: "{{ eeprom_status.stdout_lines }}"
-      when: eeprom_status.stdout != ""
+    - name: Clean the apt cache
+      ansible.builtin.apt:
+        autoclean: true
 
-    - name: "Firmware: Apply EEPROM updates (if available)"
-      shell: rpi-eeprom-update -a 2>/dev/null || true
-      register: eeprom_update
-      changed_when: "'UPDATING' in eeprom_update.stdout"
-      failed_when: false
-
-    # =========================================================================
-    # System Cleanup
-    # =========================================================================
-    - name: "Cleanup: Remove unused packages"
-      apt:
-        autoremove: yes
-        purge: yes
-
-    - name: "Cleanup: Clean apt cache"
-      apt:
-        autoclean: yes
-
-    - name: "Cleanup: Clear systemd journal (keep last 7 days)"
-      shell: journalctl --vacuum-time=7d
+    - name: Trim the systemd journal to the last 7 days
+      ansible.builtin.command:
+        argv: [journalctl, --vacuum-time=7d]
       changed_when: false
       failed_when: false
 
     # =========================================================================
     # Reboot (if needed)
     # =========================================================================
-    - name: "Reboot: Check if reboot is required"
-      stat:
+    - name: Check whether the update needs a reboot
+      ansible.builtin.stat:
         path: /var/run/reboot-required
-      register: reboot_required
+      register: update_reboot_required
 
-    - name: "Reboot: Display reboot status"
-      debug:
-        msg: "Reboot required: {{ reboot_required.stat.exists | default(false) }}"
-
-    - name: "Reboot: Perform safe reboot"
-      reboot:
+    - name: Reboot the node
+      ansible.builtin.reboot:
         msg: "Security update reboot initiated by Ansible"
         connect_timeout: 5
         reboot_timeout: "{{ reboot_timeout }}"
@@ -236,93 +312,141 @@
         post_reboot_delay: 30
         test_command: whoami
       when:
-        - reboot_required.stat.exists | default(false)
+        - update_reboot_required.stat.exists
         - not (skip_reboot | bool)
-      register: reboot_result
-
-    - name: "Reboot: Display reboot result"
-      debug:
-        msg: "Node rebooted and is back online"
-      when: reboot_result.changed | default(false)
+      register: update_reboot
 
     # =========================================================================
-    # Post-Update Verification
+    # Gates before the next node: these run even when nothing rebooted
     # =========================================================================
-    - name: "Verify: Wait for k3s to be ready"
-      shell: |
-        for i in $(seq 1 30); do
-          if systemctl is-active k3s >/dev/null 2>&1 || systemctl is-active k3s-agent >/dev/null 2>&1; then
-            echo "k3s is active"
-            exit 0
-          fi
-          sleep 5
-        done
-        echo "k3s not ready after 150s"
-        exit 1
-      register: k3s_ready
-      changed_when: false
-      when: k3s_service_status.rc == 0
-      failed_when: false
+    - name: Wait for k3s to be active
+      ansible.builtin.systemd_service:
+        name: k3s
+      register: update_k3s_unit
+      until: update_k3s_unit.status.ActiveState == 'active'
+      retries: "{{ security_update_wait_retries }}"
+      delay: "{{ security_update_wait_delay }}"
 
-    - name: "Verify: Get new kernel version"
-      shell: uname -r
-      register: kernel_after
+    - name: Wait for the local API server to be ready
+      ansible.builtin.command:
+        argv: ["{{ security_update_k3s_bin }}", kubectl, get, --raw=/readyz]
+      register: update_readyz
       changed_when: false
+      check_mode: false
+      until: update_readyz.rc == 0 and update_readyz.stdout == 'ok'
+      retries: "{{ security_update_wait_retries }}"
+      delay: "{{ security_update_wait_delay }}"
 
-    - name: "Verify: Display post-update versions"
-      debug:
+    - name: Read the boot ID
+      ansible.builtin.command:
+        argv: [cat, /proc/sys/kernel/random/boot_id]
+      register: update_boot_id
+      changed_when: false
+      check_mode: false
+
+    # Right after a reboot the API can still show the Ready status the
+    # kubelet posted before it, so the node must also report this boot's ID.
+    - name: Wait for the node to be Ready since this boot
+      ansible.builtin.command:
+        argv:
+          - "{{ security_update_k3s_bin }}"
+          - kubectl
+          - get
+          - node
+          - "{{ security_update_node_name }}"
+          - '--output=jsonpath={.status.nodeInfo.bootID} {.status.conditions[?(@.type=="Ready")].status}'
+      register: update_node_state
+      changed_when: false
+      check_mode: false
+      until: update_node_state.stdout == (update_boot_id.stdout | trim) ~ ' True'
+      retries: "{{ security_update_wait_retries }}"
+      delay: "{{ security_update_wait_delay }}"
+
+    - name: Check etcd after the update
+      ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml
+      vars:
+        etcd_health_retries: 12
+
+    - name: Uncordon the node
+      ansible.builtin.command:
+        argv: ["{{ security_update_k3s_bin }}", kubectl, uncordon, "{{ security_update_node_name }}"]
+      changed_when: true
+      when: not (update_node_was_unschedulable | bool)
+
+    - name: Check Vault after the reboot
+      when:
+        - security_update_vault_gate | bool
+        - update_reboot is changed
+      block:
+        - name: Name the auto-unseal Job
+          ansible.builtin.set_fact:
+            update_unseal_job: "security-update-unseal-{{ inventory_hostname }}-{{ now(utc=true, fmt='%Y%m%d%H%M%S') }}"
+
+        # The Job pod only runs on node-tier=stable nodes, which is why the
+        # node is uncordoned before this step.
+        - name: Run the vault-auto-unseal CronJob now
+          ansible.builtin.command:
+            argv:
+              - "{{ security_update_k3s_bin }}"
+              - kubectl
+              - --namespace=vault
+              - create
+              - job
+              - --from=cronjob/vault-auto-unseal
+              - "{{ update_unseal_job }}"
+          changed_when: true
+          when: not ansible_check_mode
+
+        # Wait for the Job to finish either way. Past runs of this Job have
+        # failed while Vault was fine, so the Vault state below decides.
+        - name: Wait for the auto-unseal Job to finish
+          ansible.builtin.command:
+            argv:
+              - "{{ security_update_k3s_bin }}"
+              - kubectl
+              - --namespace=vault
+              - get
+              - "job/{{ update_unseal_job }}"
+              - --output=jsonpath={.status.succeeded}/{.status.failed}
+          register: update_unseal_job_status
+          changed_when: false
+          until: update_unseal_job_status.stdout != '/'
+          retries: 30
+          delay: 10
+          when: not ansible_check_mode
+
+        - name: Show how the auto-unseal Job ended
+          ansible.builtin.debug:
+            msg: >-
+              Job {{ update_unseal_job }}
+              {{ 'succeeded' if update_unseal_job_status.stdout.startswith('1') else 'failed; the Vault check decides' }}
+          when: not ansible_check_mode
+
+        - name: Wait until every running Vault pod is Ready and unsealed, with one active
+          ansible.builtin.command:
+            argv: "{{ security_update_vault_pods_argv }}"
+          register: update_vault_after
+          changed_when: false
+          check_mode: false
+          until:
+            - update_vault_after.stdout_lines | length > 0
+            - update_vault_after.stdout_lines | select('search', '=true/false/True$') | list | length == 1
+            - update_vault_after.stdout_lines | reject('search', '=(true|false)/false/True$') | list | length == 0
+          retries: 18
+          delay: 10
+
+    - name: Read the running kernel after the update
+      ansible.builtin.command:
+        argv: [uname, -r]
+      register: update_kernel_after
+      changed_when: false
+      check_mode: false
+
+    - name: Show the result
+      ansible.builtin.debug:
         msg:
-          - "======================================"
-          - "Update Complete on {{ inventory_hostname }}"
-          - "======================================"
-          - "Kernel: {{ kernel_before.stdout }} → {{ kernel_after.stdout }}"
-          - "k3s: {{ k3s_version_before.stdout }} (not changed by this playbook)"
-          - "Rebooted: {{ reboot_result.changed | default(false) }}"
-          - "======================================"
-
-    # =========================================================================
-    # Kubernetes Uncordon (re-enable scheduling)
-    # =========================================================================
-    - name: "Kubernetes: Uncordon node (re-enable scheduling)"
-      delegate_to: localhost
-      become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        {{ kubectl_bin }} uncordon {{ node_fqdn.stdout }} || true
-      when: k3s_service_status.rc == 0
-      register: uncordon_result
-      failed_when: false
-
-    - name: "Kubernetes: Display uncordon result"
-      debug:
-        msg: "Node uncordoned: {{ 'success' if uncordon_result.rc == 0 else 'skipped or failed' }}"
-      when: k3s_service_status.rc == 0
-
-    # =========================================================================
-    # Wait for cluster health before next node
-    # =========================================================================
-    - name: "Cluster: Wait for node to be Ready"
-      delegate_to: localhost
-      become: false
-      shell: |
-        export KUBECONFIG={{ kubeconfig_path }}
-        for i in $(seq 1 24); do
-          STATUS=$({{ kubectl_bin }} get node {{ node_fqdn.stdout }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "Unknown")
-          if [ "$STATUS" = "True" ]; then
-            echo "Node {{ node_fqdn.stdout }} is Ready"
-            exit 0
-          fi
-          echo "Waiting for node to be Ready... (attempt $i/24)"
-          sleep 10
-        done
-        echo "Node not Ready after 4 minutes, proceeding anyway"
-        exit 0
-      register: node_ready
-      changed_when: false
-      when: k3s_service_status.rc == 0
-      failed_when: false
-
-    - name: "Cluster: Display node status"
-      debug:
-        msg: "{{ node_ready.stdout_lines | default(['Node status unknown']) }}"
-      when: k3s_service_status.rc == 0
+          - "Kernel: {{ update_kernel_before.stdout }} -> {{ update_kernel_after.stdout }}"
+          - "Packages upgraded: {{ update_apt is changed }}"
+          - "Rebooted: {{ update_reboot is changed }}"
+          - "Reboot still required: {{ update_reboot_required.stat.exists and update_reboot is not changed }}"
+          - "{{ security_update_node_name }}: Ready, /readyz ok, etcd healthy"

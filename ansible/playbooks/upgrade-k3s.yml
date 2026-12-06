@@ -78,17 +78,7 @@
     # Each wait after a restart gives up after retries x delay seconds
     k3s_upgrade_wait_retries: 60
     k3s_upgrade_wait_delay: 10
-    # etcdctl for the etcd checks: the etcd patch bundled in K3s v1.35.11 and v1.36.7
-    etcdctl_version: v3.6.14
-    etcdctl_bin: /usr/local/bin/etcdctl
-    etcdctl_cache_dir: "{{ lookup('env', 'HOME') }}/.cache/eldertree/etcd/{{ etcdctl_version }}"
-    etcdctl_argv:
-      - "{{ etcdctl_bin }}"
-      - --endpoints=https://127.0.0.1:2379
-      - --cacert=/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt
-      - --cert=/var/lib/rancher/k3s/server/tls/etcd/server-client.crt
-      - --key=/var/lib/rancher/k3s/server/tls/etcd/server-client.key
-      - --command-timeout=10s
+    # etcdctl_version and the other etcdctl_* variables are in group_vars/all.yml
 
   tasks:
     - name: Check the target version
@@ -192,14 +182,11 @@
           and the upgrade needs {{ k3s_upgrade_min_free_percent }}%.
         quiet: true
 
-    - name: Create the controller download caches
+    - name: Create the controller K3s download cache
       ansible.builtin.file:
-        path: "{{ item }}"
+        path: "{{ k3s_upgrade_cache_dir }}"
         state: directory
         mode: "0755"
-      loop:
-        - "{{ k3s_upgrade_cache_dir }}"
-        - "{{ etcdctl_cache_dir }}"
       delegate_to: localhost
       become: false
       run_once: true
@@ -219,41 +206,8 @@
       run_once: true
       check_mode: false
 
-    - name: Download etcd {{ etcdctl_version }} and check its sha256
-      ansible.builtin.get_url:
-        url: "https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
-        dest: "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
-        checksum: "sha256:https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/SHA256SUMS"
-        mode: "0644"
-      delegate_to: localhost
-      become: false
-      run_once: true
-      check_mode: false
-
-    - name: Extract etcdctl on the controller
-      ansible.builtin.command:
-        argv:
-          - tar
-          - -xzf
-          - "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}.tar.gz"
-          - -C
-          - "{{ etcdctl_cache_dir }}"
-          - --strip-components=1
-          - "etcd-{{ etcdctl_version }}-linux-{{ k3s_upgrade_arch }}/etcdctl"
-        creates: "{{ etcdctl_cache_dir }}/etcdctl"
-      delegate_to: localhost
-      become: false
-      run_once: true
-      check_mode: false
-
-    - name: Install etcdctl {{ etcdctl_version }} for the etcd checks
-      ansible.builtin.copy:
-        src: "{{ etcdctl_cache_dir }}/etcdctl"
-        dest: "{{ etcdctl_bin }}"
-        owner: root
-        group: root
-        mode: "0755"
-      check_mode: false
+    - name: Install etcdctl for the etcd checks
+      ansible.builtin.include_tasks: tasks/etcdctl-install.yml
 
     - name: Check etcd before changing anything
       ansible.builtin.include_tasks: tasks/k3s-etcd-health.yml

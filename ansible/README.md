@@ -335,7 +335,7 @@ k3s_upgrade_vault_gate: true
 k3s_upgrade_min_free_percent: 20
 k3s_upgrade_wait_retries: 60  # Each wait gives up after retries x k3s_upgrade_wait_delay (10s)
 k3s_upgrade_snapshot_dir: "~/eldertree-backups/etcd-snapshots"
-etcdctl_version: v3.6.14
+etcdctl_version: v3.6.14  # From group_vars/all.yml, shared with security-update.yml
 ```
 
 **Rollback**:
@@ -352,8 +352,66 @@ etcdctl_version: v3.6.14
 
 | Playbook | Purpose | When to Use |
 |----------|---------|-------------|
-| `security-update.yml` | Rolling OS and firmware update with reboot. It doesn't touch K3s and refuses the old K3s options. | Monthly maintenance windows |
+| `security-update.yml` | Rolling OS and firmware update with reboot, gated on etcd, the node and Vault. It doesn't touch K3s and refuses the old K3s options. | Monthly maintenance windows |
 | `upgrade-k3s.yml` | Rolling K3s upgrade, without OS updates or a reboot | Kubernetes version upgrades |
+
+### Security update (`playbooks/security-update.yml`)
+
+Rolling OS and firmware update. It runs `apt dist-upgrade`, stages any Raspberry Pi EEPROM update, and reboots a node when `/var/run/reboot-required` exists. It doesn't touch K3s: use `upgrade-k3s.yml` for that.
+
+Every node is a K3s server with an embedded etcd member, so a reboot takes one member down. The next node is touched only once that member is back and healthy, so at most one of the three members is ever down. Every check runs on the node itself, with `k3s kubectl` and with `etcdctl` against `127.0.0.1`. Nothing goes through the VIP, which drops when etcd loses quorum.
+
+**Before anything changes**, on every targeted node:
+
+- The removed K3s options (`k3s_target_version`, `skip_k3s_upgrade`) are not set.
+- `k3s.service` is active and runs `/usr/local/bin/k3s`.
+- At least `min_disk_space_mb` (1024 MB) is free on `/`.
+- The controller downloads `etcdctl`, checks its sha256 and installs it on the nodes. This is `tasks/etcdctl-install.yml`, shared with `upgrade-k3s.yml`.
+- Every etcd member is a started voter and healthy.
+
+**Then one node at a time** (`serial: 1`, any failure stops the run):
+
+1. Check that every etcd member is a started, healthy voter and that etcd has at least three members, so one reboot keeps quorum. Check that every running Vault pod is Ready and unsealed, with one active.
+2. Cordon the node. It is drained only with `-e security_update_drain=true`, and a drain that fails or times out stops the run.
+3. Run `apt dist-upgrade`, stage any EEPROM update and clean up. The EEPROM steps are best effort: a failure there is shown but doesn't stop the run.
+4. Reboot if `/var/run/reboot-required` exists, unless `-e skip_reboot=true`.
+5. Wait for `k3s.service`, `/readyz`, the node Ready since this boot and every etcd member healthy. The node counts as Ready only once the API also reports the node's current boot ID (`/proc/sys/kernel/random/boot_id`), so a Ready status from before the reboot doesn't count. These waits run even when nothing rebooted, and a wait that runs out stops the run.
+6. Uncordon the node. After a reboot, run the `vault-auto-unseal` CronJob as a Job and wait until every running Vault pod is Ready and unsealed, with one active.
+
+If the run stops, fix the cause and run it again. Nodes that are already up to date are checked and cordoned again, but they have nothing to install and don't reboot. A stop after the cordon and before the uncordon leaves that node cordoned, and a rerun keeps it cordoned because it can't tell that cordon from one you made. Uncordon it yourself once it is healthy, for example `kubectl uncordon node-2.eldertree.local`.
+
+**When it stops on purpose**:
+
+- **Vault isn't healthy.** Taking down another Vault pod could leave Vault without a raft quorum, so every running Vault pod must be Ready and unsealed, with one active. The check reads each pod's Ready condition as well as its labels: a Vault pod on a node that stopped reporting keeps its old `vault-sealed` label, but Kubernetes marks it not Ready. A Vault pod also comes back sealed after its node reboots and stays sealed until the next hourly `vault-auto-unseal` run. For example, node-1 rebooted at 01:41 UTC on 2026-12-06 after a freeze, and vault-2 stayed sealed until the 02:00 run (#327). A run started in that window stops before the first node. `-e security_update_vault_gate=false` skips both Vault checks.
+- **etcd has fewer than three members**, for example after node-1 leaves etcd (#347). Each reboot of node-2 or node-3 then loses quorum and takes the Kubernetes API down until the node is back. Pass `-e security_update_allow_quorum_loss=true` to accept that.
+- **A node runs no K3s server**, for example node-1 before it rejoins (#346). The pre-flight checks fail on it, so leave it out with `--limit node-2,node-3`.
+- **The opt-in drain can't finish.** On 2026-12-06 both `external-dns` PodDisruptionBudgets allowed 0 disruptions, and so did `vault` while vault-2 was sealed. A drain of a node that runs those pods times out and stops the run.
+
+**Usage**:
+
+```bash
+cd ansible
+ansible-playbook playbooks/security-update.yml --check   # dry run
+ansible-playbook playbooks/security-update.yml           # every node, in inventory order
+ansible-playbook playbooks/security-update.yml --limit node-3
+ansible-playbook playbooks/security-update.yml -e skip_reboot=true
+```
+
+`--check` installs the pinned `etcdctl` on the nodes (the read-only etcd checks need it) and runs every read-only check: etcd, Vault, `/readyz` and the node's Ready state. apt only simulates the upgrade. Nothing is cordoned, drained, upgraded or rebooted.
+
+**Variables** (can be overridden):
+
+```yaml
+min_disk_space_mb: 1024
+reboot_timeout: 300  # Seconds
+skip_reboot: false
+security_update_drain: false  # Cordon only
+security_update_drain_timeout: 300
+security_update_allow_quorum_loss: false  # Allow a run with fewer than three etcd members
+security_update_vault_gate: true
+security_update_wait_retries: 60  # Each wait gives up after retries x security_update_wait_delay (10s)
+etcdctl_version: v3.6.14  # From group_vars/all.yml, shared with upgrade-k3s.yml
+```
 
 ### Bootstrap FluxCD (`playbooks/bootstrap-flux.yml`)
 
