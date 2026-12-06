@@ -28,7 +28,7 @@
 #      - every etcd member is a started, healthy voter;
 #      - etcd has at least three members, so one reboot keeps quorum
 #        (-e security_update_allow_quorum_loss=true accepts fewer);
-#      - Vault has one active pod and no sealed pod
+#      - every running Vault pod is Ready and unsealed, with one active
 #        (-e security_update_vault_gate=false skips both Vault checks).
 #   2. Cordon the node. It is drained only with -e security_update_drain=true,
 #      and a drain that fails or times out stops the run.
@@ -37,7 +37,8 @@
 #   5. Wait for k3s.service, /readyz, the node Ready since this boot and every
 #      etcd member healthy. A wait that runs out stops the run.
 #   6. Uncordon the node. After a reboot, run the vault-auto-unseal CronJob as a
-#      Job and wait for one active Vault pod and no sealed one.
+#      Job and wait until every running Vault pod is Ready and unsealed, with
+#      one active.
 # A node that was already cordoned before the run stays cordoned.
 #
 # --check installs the pinned etcdctl on the nodes (the read-only etcd checks
@@ -76,6 +77,11 @@
     # Each wait after the update gives up after retries x delay seconds
     security_update_wait_retries: 60
     security_update_wait_delay: 10
+    # One line per running Vault pod: name=<vault-active>/<vault-sealed>/<Ready>.
+    # The labels are only as fresh as the pod's last update: a pod on a node
+    # that stopped reporting keeps phase Running and its old labels, but
+    # Kubernetes marks it not Ready. An unsealed standby is Ready; a sealed
+    # pod is not. Same check as the Vault gate in upgrade-k3s.yml.
     security_update_vault_pods_argv:
       - "{{ security_update_k3s_bin }}"
       - kubectl
@@ -84,7 +90,7 @@
       - pods
       - --selector=app.kubernetes.io/name=vault,component=server
       # yamllint disable-line rule:line-length
-      - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}{"\n"}{end}'
+      - '--output=jsonpath={range .items[?(@.status.phase=="Running")]}{.metadata.name}={.metadata.labels.vault-active}/{.metadata.labels.vault-sealed}/{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
 
   tasks:
     - name: Refuse the removed K3s upgrade options
@@ -173,16 +179,16 @@
           changed_when: false
           check_mode: false
 
-        - name: Require one active Vault pod and no sealed one
+        - name: Require every running Vault pod to be Ready and unsealed, with one active
           ansible.builtin.assert:
             that:
               - update_vault_before.stdout_lines | length > 0
-              - update_vault_before.stdout_lines | select('search', '=true/false$') | list | length == 1
-              - update_vault_before.stdout_lines | reject('search', '=(true|false)/false$') | list | length == 0
+              - update_vault_before.stdout_lines | select('search', '=true/false/True$') | list | length == 1
+              - update_vault_before.stdout_lines | reject('search', '=(true|false)/false/True$') | list | length == 0
             fail_msg: >-
-              Vault is not healthy (pod=active/sealed: {{ update_vault_before.stdout_lines | join(', ') }}).
-              Taking another Vault pod down now can leave Vault without a raft quorum. Unseal Vault first,
-              or pass -e security_update_vault_gate=false.
+              Vault is not healthy (pod=active/sealed/Ready: {{ update_vault_before.stdout_lines | join(', ') }}).
+              Taking another Vault pod down now can leave Vault without a raft quorum. Get every Vault pod
+              Ready and unsealed first, or pass -e security_update_vault_gate=false.
             quiet: true
 
     - name: Read this node from its local API server
@@ -416,7 +422,7 @@
               {{ 'succeeded' if update_unseal_job_status.stdout.startswith('1') else 'failed; the Vault check decides' }}
           when: not ansible_check_mode
 
-        - name: Wait for one active Vault and no sealed Vault pod
+        - name: Wait until every running Vault pod is Ready and unsealed, with one active
           ansible.builtin.command:
             argv: "{{ security_update_vault_pods_argv }}"
           register: update_vault_after
@@ -424,8 +430,8 @@
           check_mode: false
           until:
             - update_vault_after.stdout_lines | length > 0
-            - update_vault_after.stdout_lines | select('search', '=true/false$') | list | length == 1
-            - update_vault_after.stdout_lines | reject('search', '=(true|false)/false$') | list | length == 0
+            - update_vault_after.stdout_lines | select('search', '=true/false/True$') | list | length == 1
+            - update_vault_after.stdout_lines | reject('search', '=(true|false)/false/True$') | list | length == 0
           retries: 18
           delay: 10
 
