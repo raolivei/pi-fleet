@@ -305,6 +305,8 @@ Rolling K3s upgrade of the servers (embedded etcd). It swaps the `k3s` binary an
 3. Wait for the new process, `/readyz`, the node Ready at the target kubelet version and every etcd member healthy.
 4. Uncordon the node, run the `vault-auto-unseal` CronJob as a Job, and wait for one active Vault pod and no sealed one.
 
+If the run stops, fix the cause and run it again: servers already at the target are skipped. A stop between steps 1 and 4 leaves that server cordoned, and a rerun keeps it cordoned because it can't tell that cordon from one you made. Uncordon it yourself once it is healthy, for example `kubectl uncordon node-2.eldertree.local`.
+
 **Usage**:
 
 ```bash
