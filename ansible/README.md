@@ -244,12 +244,13 @@ backup_mount: "/mnt/backup"
 
 ### Install k3s (`playbooks/install-k3s.yml`)
 
-Install k3s lightweight Kubernetes cluster on Raspberry Pi. This playbook handles the complete k3s installation including system prerequisites, cgroup configuration, and kubeconfig retrieval.
+Install k3s lightweight Kubernetes cluster on Raspberry Pi. This playbook handles the complete k3s installation including system prerequisites, the kernel command line, and kubeconfig retrieval.
 
 **Features**:
 
+- Installs the K3s release pinned in `k3s_version` (`group_vars/all.yml`), and stops if it is empty or not a release tag
 - Checks if k3s is already installed (idempotent)
-- Configures cgroups for container support (Raspberry Pi requirement)
+- Keeps `cgroup_memory=1 cgroup_enable=memory` in `/boot/firmware/cmdline.txt`, removes the stale cgroup v1 switch, and checks for cgroup v2 with the memory controller
 - Installs k3s control plane with cluster-init mode
 - Installs k9s CLI tool (optional)
 - Retrieves and configures kubeconfig locally
@@ -265,7 +266,7 @@ ansible-playbook playbooks/install-k3s.yml --ask-pass --ask-become-pass
 **Variables** (can be overridden):
 
 ```yaml
-k3s_version: "" # Empty for latest, or specify like "v1.28.5+k3s1"
+k3s_version: "v1.35.0+k3s1" # From group_vars/all.yml (required)
 k3s_token: "" # Auto-generated if empty
 k3s_hostname: "node-1.eldertree.local" # Hostname for TLS SAN (must be FQDN)
 kubeconfig_path: "~/.kube/config-eldertree" # Local path to save kubeconfig
@@ -277,72 +278,80 @@ k3s_install_k9s: true # Install k9s CLI tool
 ```bash
 ansible-playbook playbooks/install-k3s.yml \
   --ask-pass --ask-become-pass \
-  -e k3s_version="v1.28.5+k3s1" \
+  -e k3s_version="v1.36.7+k3s1" \
   -e k3s_hostname="my-cluster"
 ```
 
-**Note**: This playbook will reboot the Pi if cgroup configuration is updated. The playbook will wait for the Pi to come back online automatically.
+**Note**: This playbook reboots the Pi only when the running kernel lacks `cgroup_memory=1 cgroup_enable=memory`, then waits for it to come back. To clean the command line of running nodes without a reboot, run `playbooks/fix-k3s-boot-cmdline.yml` (with `--check --diff` first).
 
 ### Upgrade k3s (`playbooks/upgrade-k3s.yml`)
 
-Perform rolling k3s upgrades across the cluster. This playbook upgrades k3s only (no OS updates, no reboot) and is designed for Kubernetes version upgrades between full maintenance windows.
+Rolling K3s upgrade of the servers (embedded etcd). It swaps the `k3s` binary and leaves the systemd unit, its env file and `/etc/rancher/k3s/config.yaml` alone, so per-node flags survive. It doesn't update the OS or reboot.
 
-**Features**:
+**Before anything changes**, on every targeted server:
 
-- Rolling upgrades (one node at a time) via `serial: 1`
-- Kubernetes drain/uncordon for graceful workload migration
-- Uses `k3s_version` from `group_vars/all.yml` as target version
-- Pre-flight version checks (skips nodes already at target version)
-- Respects PodDisruptionBudgets during drain
-- Post-upgrade cluster health verification
-- No reboot required
+- `k3s.service` is active and runs `/usr/local/bin/k3s`.
+- The version change is supported: the same minor version or the next one. A downgrade needs `-e k3s_upgrade_allow_downgrade=true` and must stay within the minor version.
+- If every node already runs the target, the run stops here and changes nothing.
+- At least 20% is free under `/var/lib/rancher/k3s`.
+- The controller downloads `k3s-arm64` and etcd's `etcdctl`, both checked against the published sha256 sums, and installs `etcdctl` on the nodes.
+- Every etcd member is a started voter and healthy (`etcdctl endpoint health --cluster`).
+- Each server takes an etcd snapshot named `pre-upgrade-<version>-…`, copied to `~/eldertree-backups/etcd-snapshots/<node>/`. The copies are 0600 in 0700 directories, because a snapshot holds every Secret.
 
-**Comparison with security-update.yml**:
+**Then one server at a time** (`serial: 1`, any failure stops the run):
 
-| Playbook | Purpose | When to Use |
-|----------|---------|-------------|
-| `security-update.yml` | Full rolling update (OS + firmware + k3s + reboot) | Monthly maintenance windows |
-| `upgrade-k3s.yml` | k3s-only rolling upgrade (no OS updates, no reboot) | K8s version upgrades between maintenance |
+1. Cordon the node. It is drained only with `-e k3s_upgrade_drain=true`, since restarting K3s doesn't stop running pods.
+2. Keep the old binary in `/var/lib/rancher/k3s/binary-backups/`, install the new one and restart `k3s`.
+3. Wait for the new process, `/readyz`, the node Ready at the target kubelet version and every etcd member healthy.
+4. Uncordon the node, run the `vault-auto-unseal` CronJob as a Job, and wait for one active Vault pod and no sealed one.
 
 **Usage**:
 
 ```bash
 cd ansible
 
-# Update target version first
-# Edit ansible/group_vars/all.yml: k3s_version: "v1.34.5+k3s1"
+# Bump k3s_version in group_vars/all.yml in its own PR, then:
+ansible-playbook playbooks/upgrade-k3s.yml --check   # dry run
+ansible-playbook playbooks/upgrade-k3s.yml           # every server, in inventory order
+ansible-playbook playbooks/upgrade-k3s.yml --limit node-2,node-3
 
-# Dry run (preview changes)
-ansible-playbook playbooks/upgrade-k3s.yml --check
-
-# Single node first (recommended)
-ansible-playbook playbooks/upgrade-k3s.yml --limit node-1
-
-# Full rolling upgrade (all nodes)
-ansible-playbook playbooks/upgrade-k3s.yml
-
-# Override target version (without editing group_vars)
-ansible-playbook playbooks/upgrade-k3s.yml -e k3s_target_version=v1.34.5+k3s1
+# One-off target without editing group_vars
+ansible-playbook playbooks/upgrade-k3s.yml -e k3s_target_version=v1.35.11+k3s1
 ```
+
+`--check` downloads and verifies the release on the controller, installs the pinned `etcdctl` on the nodes and runs the read-only checks. It takes no snapshot and changes nothing else on the nodes.
 
 **Variables** (can be overridden):
 
 ```yaml
 k3s_target_version: "{{ k3s_version }}"  # From group_vars/all.yml
-kubeconfig_path: "~/.kube/config-eldertree"  # Local kubeconfig
-kubectl_bin: kubectl  # kubectl binary
-drain_timeout: 120  # Drain timeout in seconds
-node_ready_timeout: 300  # Node ready timeout in seconds
+k3s_upgrade_drain: false  # Cordon only
+k3s_upgrade_drain_timeout: 300
+k3s_upgrade_stage_airgap_images: false  # Copy k3s-airgap-images-arm64.tar.zst before the restart
+k3s_upgrade_allow_downgrade: false  # Rollback within a minor version
+k3s_upgrade_vault_gate: true
+k3s_upgrade_min_free_percent: 20
+k3s_upgrade_wait_retries: 60  # Each wait gives up after retries x k3s_upgrade_wait_delay (10s)
+k3s_upgrade_snapshot_dir: "~/eldertree-backups/etcd-snapshots"
+etcdctl_version: v3.6.14
 ```
 
-**Workflow**:
+**Rollback**:
 
-1. Pre-flight: Check current version, skip if already at target
-2. Drain: Evacuate workloads from node (respects PDBs)
-3. Upgrade: Stop k3s, install target version, start k3s
-4. Verify: Wait for k3s service to be active
-5. Uncordon: Re-enable scheduling on node
-6. Health check: Wait for node to be Ready before proceeding to next node
+- **Within a minor version** (for example v1.35.11 back to v1.35.0): rerun with `-e k3s_target_version=v1.35.0+k3s1 -e k3s_upgrade_allow_downgrade=true`.
+- **Across a minor version:** Kubernetes doesn't support minor downgrades, so restore the pre-upgrade snapshot:
+  1. Stop `k3s` on every server.
+  2. On one server, run the previous binary with `k3s server --cluster-reset --cluster-reset-restore-path=<snapshot>`.
+  3. On the other servers, move `/var/lib/rancher/k3s/server/db` aside and start `k3s` so they rejoin.
+
+  The restore needs the cluster token from `/var/lib/rancher/k3s/server/token`, so keep a copy outside the cluster.
+
+**Related playbooks**:
+
+| Playbook | Purpose | When to Use |
+|----------|---------|-------------|
+| `security-update.yml` | Rolling OS and firmware update with reboot. It doesn't touch K3s and refuses the old K3s options. | Monthly maintenance windows |
+| `upgrade-k3s.yml` | Rolling K3s upgrade, without OS updates or a reboot | Kubernetes version upgrades |
 
 ### Bootstrap FluxCD (`playbooks/bootstrap-flux.yml`)
 
