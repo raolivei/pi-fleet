@@ -465,17 +465,28 @@
                   - "{{ k3s_upgrade_unseal_job }}"
               changed_when: true
 
-            - name: Wait for the auto-unseal Job to complete
+            # Wait for the Job to finish either way. Past runs of this Job have
+            # failed while Vault was fine, so the Vault state below decides.
+            - name: Wait for the auto-unseal Job to finish
               ansible.builtin.command:
                 argv:
                   - "{{ k3s_upgrade_bin }}"
                   - kubectl
                   - --namespace=vault
-                  - wait
-                  - --for=condition=complete
-                  - --timeout=300s
+                  - get
                   - "job/{{ k3s_upgrade_unseal_job }}"
+                  - --output=jsonpath={.status.succeeded}/{.status.failed}
+              register: k3s_unseal_job_status
               changed_when: false
+              until: k3s_unseal_job_status.stdout != '/'
+              retries: 30
+              delay: 10
+
+            - name: Show how the auto-unseal Job ended
+              ansible.builtin.debug:
+                msg: >-
+                  Job {{ k3s_upgrade_unseal_job }}
+                  {{ 'succeeded' if k3s_unseal_job_status.stdout.startswith('1') else 'failed; the Vault check decides' }}
 
             - name: Wait for one active Vault and no sealed Vault pod
               ansible.builtin.command:

@@ -341,7 +341,7 @@ etcdctl_version: v3.6.14
 - **Within a minor version** (for example v1.35.11 back to v1.35.0): rerun with `-e k3s_target_version=v1.35.0+k3s1 -e k3s_upgrade_allow_downgrade=true`.
 - **Across a minor version:** Kubernetes doesn't support minor downgrades, so restore the pre-upgrade snapshot:
   1. Stop `k3s` on every server.
-  2. On one server, run the previous binary with `k3s server --cluster-reset --cluster-reset-restore-path=<snapshot>`.
+  2. On one server, run the previous binary with `k3s server --cluster-reset --cluster-reset-restore-path=<snapshot>`. The path is local to that server: use its own copy in `/var/lib/rancher/k3s/server/db/snapshots/`, or copy the controller's copy back first.
   3. On the other servers, move `/var/lib/rancher/k3s/server/db` aside and start `k3s` so they rejoin.
 
   The restore needs the cluster token from `/var/lib/rancher/k3s/server/token`, so keep a copy outside the cluster.
