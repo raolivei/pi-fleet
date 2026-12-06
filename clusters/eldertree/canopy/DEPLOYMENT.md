@@ -132,26 +132,23 @@ Both routes proxy `/v1/*` to the API and `/*` to the frontend.
 
 ### Updating Images
 
-Images use `tag: latest` with `pullPolicy: Always` for single-user simplicity. To deploy new versions:
+Canopy deploys by release tag. Merges to canopy's `main` build no images. A release is:
+
+1. A canopy release PR bumps `VERSION` (e.g. `0.11.0`) and dates the CHANGELOG section.
+2. After it merges, push the tag from that commit (with your own credentials, not a workflow token):
+   `git tag -a v0.11.0 -m "canopy v0.11.0" && git push origin v0.11.0`.
+3. canopy's `build-and-push.yml` builds and pushes both images once.
+4. `image-automation.yaml` here sees the new exact `vX.Y.Z` tag. Flux commits the new tag into `helmrelease.yaml` for the API, the frontend and the `migrate` init container, and the HelmRelease rolls out.
 
 ```bash
-# Build and push new images (from canopy repo)
-docker build -t ghcr.io/raolivei/canopy-api:latest -f backend/Dockerfile .
-docker push ghcr.io/raolivei/canopy-api:latest
-
-docker build -t ghcr.io/raolivei/canopy-frontend:latest -f frontend/Dockerfile .
-docker push ghcr.io/raolivei/canopy-frontend:latest
-
-# Restart deployments to pull new images
-kubectl rollout restart deployment/canopy-api -n canopy
-kubectl rollout restart deployment/canopy-frontend -n canopy
-
-# Watch rollout
+# Follow a release
+flux get images policy -n canopy           # canopy-api-policy / canopy-frontend-policy → vX.Y.Z
+flux get images update -n canopy           # last commit pushed by canopy-updates
 kubectl rollout status deployment/canopy-api -n canopy
 kubectl rollout status deployment/canopy-frontend -n canopy
 ```
 
-**Optional**: To enable automatic image updates, restore `image-automation.yaml` from git history and delete the note in `helmrelease.yaml` lines 23-29.
+To roll back, pin the previous tag in `helmrelease.yaml` and narrow the ImagePolicy range in the same commit, or the automation moves it forward again.
 
 ### Running Migrations After Updates
 
