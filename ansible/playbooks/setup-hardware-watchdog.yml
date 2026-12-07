@@ -153,18 +153,25 @@
         force: no
 
   handlers:
-    - name: restart watchdog
-      block:
-        - name: Restart watchdog service
-          systemd:
-            name: watchdog
-            state: restarted
-      rescue:
-        - name: Start watchdog after failed restart
-          systemd:
-            name: watchdog
-            state: started
-            enabled: yes
+    # Two handlers listening on one topic, not a block: ansible-core 2.20 does
+    # not register a block's name as a handler, so `notify: restart watchdog`
+    # failed. A restart can be cancelled: stopping watchdog.service triggers
+    # its OnFailure= fallback wd_keepalive, which Conflicts= with watchdog.
+    # Starting watchdog afterwards stops wd_keepalive and takes /dev/watchdog.
+    - name: Restart watchdog service
+      systemd:
+        name: watchdog
+        state: restarted
+      register: watchdog_restart
+      failed_when: false
+      listen: restart watchdog
+
+    - name: Ensure watchdog service is running after restart
+      systemd:
+        name: watchdog
+        state: started
+        enabled: yes
+      listen: restart watchdog
 
     - name: restart journald
       systemd:
