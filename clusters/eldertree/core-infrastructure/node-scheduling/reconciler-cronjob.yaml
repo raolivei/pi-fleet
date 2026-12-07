@@ -45,14 +45,17 @@ spec:
                 - configMapRef:
                     name: node-scheduling-config
               env:
-                - name: KUBECTL_REQUEST_TIMEOUT
-                  value: "30s"
+                - name: KUBECTL_CALL_TIMEOUT_SECONDS
+                  value: "30"
               command:
                 - /bin/bash
                 - -ec
                 - |
                   set -e
-                  kubectl() { command kubectl --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" "$@"; }
+                  # Bound each call with timeout(1), NOT --request-timeout: any
+                  # client override flag makes kubectl skip its in-cluster
+                  # config fallback and dial localhost:8080.
+                  kubectl() { timeout "${KUBECTL_CALL_TIMEOUT_SECONDS}" kubectl "$@"; }
 
                   TAINT="${TAINT_KEY}=${TAINT_VALUE}:${TAINT_EFFECT}"
 
