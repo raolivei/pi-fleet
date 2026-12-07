@@ -11,11 +11,16 @@ metadata:
 spec:
   schedule: "*/15 * * * *"
   concurrencyPolicy: Forbid
+  # A missed slot is simply skipped; the next run reconciles the same state.
+  startingDeadlineSeconds: 300
   successfulJobsHistoryLimit: 2
   failedJobsHistoryLimit: 2
   jobTemplate:
     spec:
       backoffLimit: 1
+      # With concurrencyPolicy: Forbid, a hung run blocks every later run.
+      # Kill any run after 5 minutes (a healthy run takes seconds).
+      activeDeadlineSeconds: 300
       template:
         metadata:
           labels:
@@ -31,22 +36,23 @@ spec:
             kubernetes.io/arch: arm64
           containers:
             - name: kubectl
-              # rancher/kubectl is distroless (no /bin/sh); install kubectl in a shell image.
-              image: debian:bookworm-slim
+              # alpine/k8s ships kubectl + bash, so runs need no apt/curl from
+              # the internet (a stalled download hung a run for 46h in Dec 2026).
+              # rancher/kubectl is distroless (no shell), so it can't run this script.
+              image: alpine/k8s:1.35.0
               imagePullPolicy: IfNotPresent
               envFrom:
                 - configMapRef:
                     name: node-scheduling-config
+              env:
+                - name: KUBECTL_REQUEST_TIMEOUT
+                  value: "30s"
               command:
                 - /bin/bash
                 - -ec
                 - |
                   set -e
-                  apt-get update -qq
-                  apt-get install -y -qq curl ca-certificates
-                  curl -sLO "https://dl.k8s.io/release/v1.35.0/bin/linux/arm64/kubectl"
-                  chmod +x kubectl
-                  export PATH="$PWD:$PATH"
+                  kubectl() { command kubectl --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" "$@"; }
 
                   TAINT="${TAINT_KEY}=${TAINT_VALUE}:${TAINT_EFFECT}"
 

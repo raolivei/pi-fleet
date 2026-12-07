@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ### Fixed
 
+- **node-scheduling-tier-reconciler can no longer hang forever** — one run (job `29940705`) sat in `Running` for 46h with no output, and because the CronJob uses `concurrencyPolicy: Forbid` it blocked every later 15-minute run, so node labels and taints stopped being reconciled. Each run used `debian:bookworm-slim` and fetched `apt` packages plus kubectl from the internet at startup, and nothing bounded how long that could take. Now: image `alpine/k8s:1.35.0` (kubectl + bash built in, arm64, pinned to the cluster version) with no network installs, `activeDeadlineSeconds: 300` on the job, `startingDeadlineSeconds: 300` on the CronJob, and a 30s `--request-timeout` on every kubectl call. The reconciler only labels and taints nodes; it did not cause the node-1 reboot on 2026-12-06.
+
 - **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.
 
 - **Canopy network isolation** — default-deny ingress NetworkPolicy in the `canopy` namespace, with explicit allows: Traefik → frontend/API; `canopy-api` (and its `migrate` init container) → Postgres/Redis; the `observability` exporters → Postgres/Redis. Public access via Cloudflare Tunnel still enters through Traefik and is unchanged (canopy #154).
