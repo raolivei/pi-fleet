@@ -3,6 +3,7 @@
 # Default-deny ingress for every pod in the namespace, then allow only:
 #   Traefik (kube-system)           -> canopy-frontend:3000, canopy-api:8000
 #   canopy-api (incl. migrate init) -> canopy-postgres:5432, canopy-redis:6379
+#   canopy-daily (CronJob)          -> canopy-postgres:5432
 #   observability exporters         -> canopy-postgres:5432, canopy-redis:6379
 #
 # Public access is unaffected: phone -> Cloudflare -> cloudflared -> Traefik
@@ -68,6 +69,10 @@ spec:
             matchLabels:
               app: canopy
               component: canopy-api
+        - podSelector:
+            matchLabels:
+              app: canopy
+              component: canopy-daily
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: observability

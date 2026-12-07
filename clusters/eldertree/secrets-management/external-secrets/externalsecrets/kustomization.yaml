@@ -4,6 +4,7 @@ resources:
   - grafana-admin.yaml
   - flux-git-ssh.yaml
   - canopy-secrets.yaml
+  - canopy-coinstats.yaml
   # - ghcr-secret.yaml # DISABLED - GHCR token stored per-app or shared from canopy
   - swimto-secrets.yaml
   # - us-law-severity-map-secrets.yaml # DISABLED - us-law-severity-map namespace not created (app disabled)

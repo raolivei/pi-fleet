@@ -4,6 +4,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ## [Unreleased]
 
+### Added
+
+- **Canopy daily job** — `canopy-daily` CronJob (18:30 America/Toronto) runs `python -m backend.jobs.daily` on the API image, pinned to the same release-tag policy: Bank of Canada rates, CoinStats holdings, current prices and daily closes, so Canopy's history charts fill themselves. Its pods may reach Postgres. The CoinStats read-only key comes from Vault `secret/canopy/coinstats` (`api-key`) through its own `canopy-coinstats` ExternalSecret, optional in the API and the job (canopy #156, #162).
+
 ### Fixed
 
 - **Canopy deploys on release tags** — restore Flux image automation for `canopy-api` and `canopy-frontend`, limited to exact `vX.Y.Z` tags, and pin the API, frontend and `migrate` init container to the policy (`v0.10.20` today) instead of `latest` with `pullPolicy: Always`. Canopy now builds images only from a pushed release tag, so a pull-request build can no longer replace the running image (canopy #156, #157).

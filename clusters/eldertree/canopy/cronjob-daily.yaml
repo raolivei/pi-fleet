@@ -1,0 +1,63 @@
+# Canopy daily job (raolivei/canopy#156): Bank of Canada rates, CoinStats
+# holdings, current prices and daily closes, so net-worth and investment
+# history fill themselves (`python -m backend.jobs.daily`, canopy >= v0.11.0).
+#
+# Runs on the API image, kept on the same release tag as the API by the
+# $imagepolicy marker below. 18:30 Toronto time is after the TSX close and the
+# Bank of Canada's daily rates. Each step runs on its own; a failed step makes
+# the Job fail, so a failure shows on the CronJob. Logs carry counts only.
+#
+# Its pods are labelled component=canopy-daily, not canopy-api, so the API
+# Service never routes to them; networkpolicy.yaml lets them reach Postgres.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: canopy-daily
+  namespace: canopy
+  labels:
+    app: canopy
+    component: canopy-daily
+spec:
+  schedule: "30 18 * * *"
+  timeZone: America/Toronto
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app: canopy
+            component: canopy-daily
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: ghcr-secret
+          containers:
+            - name: daily
+              image: ghcr.io/raolivei/canopy-api:v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy"}
+              imagePullPolicy: IfNotPresent
+              workingDir: /app
+              command: ["python", "-m", "backend.jobs.daily"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: canopy-secrets
+                      key: database-url
+                - name: ENVIRONMENT
+                  value: "production"
+                - name: COINSTATS_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: canopy-coinstats
+                      key: api-key
+                      optional: true
+              resources:
+                requests: { cpu: "100m", memory: "192Mi" }
+                limits: { cpu: "500m", memory: "512Mi" }
