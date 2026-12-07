@@ -65,6 +65,23 @@ k3s_cluster_cidr: "10.42.0.0/16"
 # on that interface and kube-vip VIP (192.168.2.100) cannot reach it
 k3s_bind_address: "0.0.0.0"
 
+# etcdctl for the etcd gates in upgrade-k3s.yml and security-update.yml
+# (tasks/etcdctl-install.yml, tasks/k3s-etcd-health.yml): the etcd patch
+# bundled in K3s v1.35.11 and v1.36.7. The gates run on each server against
+# its own etcd member on 127.0.0.1, never through the VIP, which drops when
+# etcd loses quorum.
+etcdctl_version: v3.6.14
+etcdctl_arch: arm64
+etcdctl_bin: /usr/local/bin/etcdctl
+etcdctl_cache_dir: "{{ lookup('env', 'HOME') }}/.cache/eldertree/etcd/{{ etcdctl_version }}"
+etcdctl_argv:
+  - "{{ etcdctl_bin }}"
+  - --endpoints=https://127.0.0.1:2379
+  - --cacert=/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt
+  - --cert=/var/lib/rancher/k3s/server/tls/etcd/server-client.crt
+  - --key=/var/lib/rancher/k3s/server/tls/etcd/server-client.key
+  - --command-timeout=10s
+
 # Services to disable on all nodes
 # (Tailscale was previously disabled due to same-LAN routing conflicts; re-enabled as the path to access all services from Mac when Mac is never on gigabit — see docs/TAILSCALE.md)
 disabled_services: []

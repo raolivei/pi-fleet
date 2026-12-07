@@ -1,0 +1,29 @@
+---
+# Cleans the kernel command line on running K3s nodes without a reboot.
+#
+# Removes the stale cgroup v1 switch systemd.unified_cgroup_hierarchy=0 from
+# /boot/firmware/cmdline.txt and makes sure cgroup_memory=1
+# cgroup_enable=memory are present. Only those tokens change, and the old file
+# is kept as cmdline.txt.pre-cgroup-v2. The nodes already run cgroup v2
+# (systemd 257 ignores the switch), so the edit only matters at the next boot.
+#
+# Usage (from ansible/):
+#   ansible-playbook playbooks/fix-k3s-boot-cmdline.yml --check --diff
+#   ansible-playbook playbooks/fix-k3s-boot-cmdline.yml --limit node-3
+- name: Clean the K3s kernel command line
+  hosts: raspberry_pi
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Check that the node runs cgroup v2 with the memory controller
+      ansible.builtin.include_tasks: tasks/k3s-cgroup-check.yml
+
+    - name: Keep the kernel command line K3s needs
+      ansible.builtin.include_tasks: tasks/k3s-boot-cmdline.yml
+
+    - name: Report a pending reboot
+      ansible.builtin.debug:
+        msg: "The running kernel on {{ inventory_hostname }} lacks the memory cgroup settings until it reboots."
+      when: k3s_boot_cmdline_reboot_needed | bool

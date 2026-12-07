@@ -1,0 +1,32 @@
+---
+# Fails unless the node runs cgroup v2 with the memory controller. Kubelet
+# runs with failCgroupV1: true and needs both.
+- name: Read the cgroup file system type
+  ansible.builtin.command:
+    argv: [stat, -fc, "%T", /sys/fs/cgroup]
+  register: k3s_cgroup_fs
+  changed_when: false
+  check_mode: false
+
+- name: Require cgroup v2
+  ansible.builtin.assert:
+    that:
+      - k3s_cgroup_fs.stdout == 'cgroup2fs'
+    fail_msg: >-
+      {{ inventory_hostname }} mounts {{ k3s_cgroup_fs.stdout }} on /sys/fs/cgroup.
+      Kubelet runs with failCgroupV1 and needs cgroup v2 (cgroup2fs).
+    quiet: true
+
+- name: Read the cgroup v2 controllers
+  ansible.builtin.slurp:
+    src: /sys/fs/cgroup/cgroup.controllers
+  register: k3s_cgroup_controllers
+
+- name: Require the memory controller
+  ansible.builtin.assert:
+    that:
+      - "'memory' in (k3s_cgroup_controllers.content | b64decode).split()"
+    fail_msg: >-
+      {{ inventory_hostname }} has no memory cgroup controller. Check that /boot/firmware/cmdline.txt
+      has cgroup_memory=1 cgroup_enable=memory, then reboot.
+    quiet: true
