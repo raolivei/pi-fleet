@@ -52,6 +52,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 - **OpenClaw skills refactored to individual files via `configMapGenerator`** — replaced the monolithic `skills-configmap.yaml` (all skills inline as YAML literals) with a `skills/` directory of individual `.md` files and a Kustomize `configMapGenerator` block in `kustomization.yaml`. `disableNameSuffixHash: true` keeps the ConfigMap name stable. Adding a new skill is now a one-file change + one line in `kustomization.yaml` instead of editing a 700-line YAML. Existing `helmrelease.yaml` volume mounts are unchanged.
 
+- **cert-manager v1.16.2 → v1.17.4 (#344)** — the first of five one-minor steps to v1.21.3, which supports Kubernetes 1.36; v1.16 is end of life. With our values the chart renders the same 50 objects, and only image tags and version labels change. The 1.17 switch to SHA-384 and SHA-512 signatures applies to certificates with 3072- or 4096-bit RSA keys, and all 15 of ours use the default 2048-bit key. The deprecated `ValidateCAA` feature gate isn't set here.
+
 ### Fixed
 
 - **OpenClaw stack refresh (2026-11-12)** — pi-fleet `1.4.0` selects digest-pinned OpenClaw `2026.11.3` and Ollama `0.40.16`, with ARM64 manifests verified. Retain compatible kubectl `1.35.10`, the canonical approvals startup repair, and the existing shared publisher/Flux release process. Use canonical `tools.exec.mode` for the upgraded runtime; promote only after the preceding runtime has repaired live state.
