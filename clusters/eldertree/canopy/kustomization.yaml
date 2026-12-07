@@ -18,3 +18,5 @@ resources:
   # Release-tag image automation: ImageRepository/ImagePolicy/ImageUpdateAutomation
   # rewrite the $imagepolicy markers in helmrelease.yaml when canopy pushes vX.Y.Z
   - image-automation.yaml
+  # Daily rates, CoinStats, prices and closes (python -m backend.jobs.daily)
+  - cronjob-daily.yaml
