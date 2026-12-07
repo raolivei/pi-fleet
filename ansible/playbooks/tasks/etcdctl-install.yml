@@ -1,0 +1,52 @@
+---
+# Installs etcd's etcdctl on the K3s servers for tasks/k3s-etcd-health.yml.
+# The controller downloads the etcd release once, checks it against the
+# release's SHA256SUMS and copies etcdctl to etcdctl_bin on every node. The
+# etcdctl_* variables are in group_vars/all.yml. Include it from a play
+# without `serial`: run_once fires once per batch. The tasks also run under
+# --check, because the read-only etcd checks need the binary.
+- name: Create the controller etcd download cache
+  ansible.builtin.file:
+    path: "{{ etcdctl_cache_dir }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+
+- name: Download etcd {{ etcdctl_version }} and check its sha256
+  ansible.builtin.get_url:
+    url: "https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/etcd-{{ etcdctl_version }}-linux-{{ etcdctl_arch }}.tar.gz"
+    dest: "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ etcdctl_arch }}.tar.gz"
+    checksum: "sha256:https://github.com/etcd-io/etcd/releases/download/{{ etcdctl_version }}/SHA256SUMS"
+    mode: "0644"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+
+- name: Extract etcdctl on the controller
+  ansible.builtin.command:
+    argv:
+      - tar
+      - -xzf
+      - "{{ etcdctl_cache_dir }}/etcd-{{ etcdctl_version }}-linux-{{ etcdctl_arch }}.tar.gz"
+      - -C
+      - "{{ etcdctl_cache_dir }}"
+      - --strip-components=1
+      - "etcd-{{ etcdctl_version }}-linux-{{ etcdctl_arch }}/etcdctl"
+    creates: "{{ etcdctl_cache_dir }}/etcdctl"
+  delegate_to: localhost
+  become: false
+  run_once: true
+  check_mode: false
+
+- name: Install etcdctl {{ etcdctl_version }} for the etcd checks
+  ansible.builtin.copy:
+    src: "{{ etcdctl_cache_dir }}/etcdctl"
+    dest: "{{ etcdctl_bin }}"
+    owner: root
+    group: root
+    mode: "0755"
+  check_mode: false
