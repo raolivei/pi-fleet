@@ -25,20 +25,18 @@ spec:
   values:
     # ============================================================
     # Canopy - Personal finance
-    # Images: `latest` + pullPolicy Always (single-user; always re-resolve digest).
-    # After removing image-automation from Git, delete orphaned Flux image CRs once, e.g.:
-    #   kubectl delete imageupdateautomation/canopy-updates -n canopy --ignore-not-found
-    #   kubectl delete imagepolicy/canopy-api-policy imagepolicy/canopy-frontend-policy -n canopy --ignore-not-found
-    #   kubectl delete imagerepository/canopy-api imagerepository/canopy-frontend -n canopy --ignore-not-found
-    # To pin semver + ImageUpdateAutomation again, restore image-automation.yaml from git history.
+    # Images: pinned release tags. Canopy builds images only from a pushed
+    # `vX.Y.Z` release tag; image-automation.yaml follows those tags and
+    # rewrites the `$imagepolicy` markers below (api, frontend and the
+    # `migrate` init container stay on the same release).
     # ============================================================
 
     components:
       canopy-api:
         image:
           repository: ghcr.io/raolivei/canopy-api
-          tag: latest
-          pullPolicy: Always
+          tag: v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy:tag"}
+          pullPolicy: IfNotPresent
         replicas: 2
         port: 8000
         # Migrate before serving. Alembic holds a PostgreSQL advisory lock
@@ -48,8 +46,8 @@ spec:
         #   kubectl logs <pod> -c migrate -n canopy
         initContainers:
           - name: migrate
-            image: ghcr.io/raolivei/canopy-api:latest
-            imagePullPolicy: Always
+            image: ghcr.io/raolivei/canopy-api:v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy"}
+            imagePullPolicy: IfNotPresent
             workingDir: /app/backend
             command: ["alembic", "upgrade", "head"]
             env:
@@ -103,8 +101,8 @@ spec:
       canopy-frontend:
         image:
           repository: ghcr.io/raolivei/canopy-frontend
-          tag: latest
-          pullPolicy: Always
+          tag: v0.10.20 # {"$imagepolicy": "canopy:canopy-frontend-policy:tag"}
+          pullPolicy: IfNotPresent
         replicas: 2
         port: 3000
         probesEnabled: false
