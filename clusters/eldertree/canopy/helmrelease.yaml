@@ -30,12 +30,11 @@ spec:
     # rewrites the `$imagepolicy` markers below (api, frontend and the
     # `migrate` init container stay on the same release).
     # ============================================================
-
     components:
       canopy-api:
         image:
           repository: ghcr.io/raolivei/canopy-api
-          tag: v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy:tag"}
+          tag: v0.11.0 # {"$imagepolicy": "canopy:canopy-api-policy:tag"}
           pullPolicy: IfNotPresent
         replicas: 2
         port: 8000
@@ -46,7 +45,7 @@ spec:
         #   kubectl logs <pod> -c migrate -n canopy
         initContainers:
           - name: migrate
-            image: ghcr.io/raolivei/canopy-api:v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy"}
+            image: ghcr.io/raolivei/canopy-api:v0.11.0 # {"$imagepolicy": "canopy:canopy-api-policy"}
             imagePullPolicy: IfNotPresent
             workingDir: /app/backend
             command: ["alembic", "upgrade", "head"]
@@ -59,8 +58,8 @@ spec:
               - name: ENVIRONMENT
                 value: "production"
             resources:
-              requests: { cpu: "100m", memory: "128Mi" }
-              limits: { cpu: "500m", memory: "384Mi" }
+              requests: {cpu: "100m", memory: "128Mi"}
+              limits: {cpu: "500m", memory: "384Mi"}
         env:
           - name: DATABASE_URL
             valueFrom:
@@ -91,13 +90,12 @@ spec:
                 key: wise-api-token
                 optional: true
         resources:
-          requests: { cpu: "250m", memory: "256Mi" }
-          limits: { cpu: "500m", memory: "512Mi" }
+          requests: {cpu: "250m", memory: "256Mi"}
+          limits: {cpu: "500m", memory: "512Mi"}
         probes:
           path: /v1/health
-          liveness: { initialDelaySeconds: 30, periodSeconds: 10 }
-          readiness: { initialDelaySeconds: 5, periodSeconds: 5 }
-
+          liveness: {initialDelaySeconds: 30, periodSeconds: 10}
+          readiness: {initialDelaySeconds: 5, periodSeconds: 5}
       canopy-frontend:
         image:
           repository: ghcr.io/raolivei/canopy-frontend
@@ -111,9 +109,8 @@ spec:
         # NEXT_PUBLIC_* is baked at `next build`; runtime cluster DNS (canopy-api) is invalid in the
         # browser. Omit so the client uses same-origin `/v1/...` behind Traefik (see ingress paths).
         resources:
-          requests: { cpu: "100m", memory: "128Mi" }
-          limits: { cpu: "200m", memory: "256Mi" }
-
+          requests: {cpu: "100m", memory: "128Mi"}
+          limits: {cpu: "200m", memory: "256Mi"}
       canopy-redis:
         image:
           repository: redis
@@ -122,15 +119,14 @@ spec:
         port: 6379
         probesEnabled: false
         resources:
-          requests: { cpu: "50m", memory: "64Mi" }
-          limits: { cpu: "100m", memory: "128Mi" }
+          requests: {cpu: "50m", memory: "64Mi"}
+          limits: {cpu: "100m", memory: "128Mi"}
         volumeMounts:
           - name: redis-data
             mountPath: /data
         volumes:
           - name: redis-data
             emptyDir: {}
-
     # -- Middleware
     middleware:
       redirect-https:
@@ -140,7 +136,6 @@ spec:
       canopy-basic-auth:
         type: basicAuth
         secret: canopy-basic-auth
-
     # -- Ingress
     ingress:
       # --- Local (canopy.eldertree.local) ---
@@ -160,7 +155,6 @@ spec:
             port: 8000
         annotations:
           external-dns.alpha.kubernetes.io/hostname: canopy.eldertree.local
-
       # --- Public (canopy.eldertree.xyz) ---
       canopy-public:
         host: canopy.eldertree.xyz
