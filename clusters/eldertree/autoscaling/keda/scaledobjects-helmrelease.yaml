@@ -27,6 +27,21 @@ spec:
   upgrade:
     cleanupOnFail: true
 
+  # OUTAGE PAUSE (2026-12, node-2 down; node-3 is the only node and is out of requests).
+  # swimto-api is paused at 0 (see swimto/helmrelease.yaml); KEDA drops its HPA while paused. Remove this block to restore.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: ScaledObject
+              name: swimto-api-scaler
+            patch: |
+              apiVersion: keda.sh/v1alpha1
+              kind: ScaledObject
+              metadata:
+                name: swimto-api-scaler
+                annotations:
+                  autoscaling.keda.sh/paused-replicas: "0"
   values:
     swimto:
       # Single-instance databases with persistent storage are not horizontally scalable.

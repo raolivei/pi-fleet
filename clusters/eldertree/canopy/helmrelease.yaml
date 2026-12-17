@@ -22,6 +22,18 @@ spec:
   # what Git declares. Without it Helm leaves live drift in place.
   driftDetection:
     mode: enabled
+  # OUTAGE PAUSE (2026-12, node-2 down; node-3 is the only node and is out of requests).
+  # canopy-frontend serves nothing while canopy-api/Postgres are down (PV on node-2). Remove this block to restore.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+              name: canopy-frontend
+            patch: |
+              - op: replace
+                path: /spec/replicas
+                value: 0
   values:
     # ============================================================
     # Canopy - Personal finance
