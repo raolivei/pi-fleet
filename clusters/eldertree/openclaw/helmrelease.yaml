@@ -216,9 +216,11 @@ spec:
           - name: elder-data
             mountPath: /data
         volumes:
+          # /data/repos is a re-clonable git cache. emptyDir (not a local-path PVC)
+          # so Elder can reschedule when a node is down; a PVC pins it to one node.
           - name: elder-data
-            persistentVolumeClaim:
-              claimName: elder-data
+            emptyDir:
+              sizeLimit: 5Gi
     # -- Middleware
     middleware:
       redirect-https:
