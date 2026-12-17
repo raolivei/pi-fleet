@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/). Dates are ISO 86
 
 ### Fixed
 
+- Start the Canopy CronJob on the first API image containing the daily command (v0.11.0), including before the first Flux image update.
+
 - **Canopy deploys on release tags** — restore Flux image automation for `canopy-api` and `canopy-frontend`, limited to exact `vX.Y.Z` tags, and pin the API, frontend and `migrate` init container to the policy (`v0.10.20` today) instead of `latest` with `pullPolicy: Always`. Canopy now builds images only from a pushed release tag, so a pull-request build can no longer replace the running image (canopy #156, #157).
 
 - **OpenClaw heartbeat and compaction recovery** — disable scheduled heartbeats, use native Ollama transport with explicit context and thinking controls, and dedicate the installed Nano model to bounded compaction. Preserve Qwen for normal agent work and keep automatic paid chat fallbacks disabled.

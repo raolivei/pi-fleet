@@ -40,7 +40,7 @@ spec:
             - name: ghcr-secret
           containers:
             - name: daily
-              image: ghcr.io/raolivei/canopy-api:v0.10.20 # {"$imagepolicy": "canopy:canopy-api-policy"}
+              image: ghcr.io/raolivei/canopy-api:v0.11.0 # {"$imagepolicy": "canopy:canopy-api-policy"}
               imagePullPolicy: IfNotPresent
               workingDir: /app
               command: ["python", "-m", "backend.jobs.daily"]
