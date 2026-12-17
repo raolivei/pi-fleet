@@ -18,6 +18,19 @@ spec:
   releaseName: swimto
   upgrade:
     cleanupOnFail: true
+  # OUTAGE PAUSE (2026-12, node-2 down; node-3 is the only node and is out of requests).
+  # swimto-api crash-loops without its Postgres (PV stranded on node-2). KEDA is paused
+  # at 0 in autoscaling/keda/scaledobjects-helmrelease.yaml; this keeps Helm from restoring 2. Remove this block to restore.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+              name: swimto-api
+            patch: |
+              - op: replace
+                path: /spec/replicas
+                value: 0
   values:
     # ============================================================
     # SwimTO - Toronto pool schedules

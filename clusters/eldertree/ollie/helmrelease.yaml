@@ -19,6 +19,18 @@ spec:
         namespace: flux-system
       interval: 30m
   releaseName: ollie
+  # OUTAGE PAUSE (2026-12, node-2 down; node-3 is the only node and is out of requests).
+  # ollie-ui is useless while ollie-core is down (PV on node-2). Remove this block to restore.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+              name: ollie-ui
+            patch: |
+              - op: replace
+                path: /spec/replicas
+                value: 0
   values:
     imagePullSecrets:
       - name: ghcr-secret
