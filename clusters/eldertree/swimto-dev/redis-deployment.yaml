@@ -6,7 +6,7 @@ metadata:
   labels:
     app: redis
 spec:
-  replicas: 1
+  replicas: 0 # paused while node-2 is down (node-3 capacity); restore to 1 with swimto-api/web
   selector:
     matchLabels:
       app: redis
