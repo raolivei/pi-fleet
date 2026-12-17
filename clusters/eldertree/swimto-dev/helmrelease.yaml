@@ -28,6 +28,19 @@ spec:
     cleanupOnFail: true
     remediation:
       retries: 3
+  # Paused while node-2 is down (2026-12): node-3 is out of CPU/memory requests and this
+  # env's Postgres PV is stranded on node-2. The chart does `replicas | default 1`, so 0
+  # cannot be set via values; patch the rendered Deployments instead. PVCs are untouched.
+  # Remove this block (and set redis-deployment.yaml back to replicas: 1) to restore.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: Deployment
+            patch: |
+              - op: replace
+                path: /spec/replicas
+                value: 0
   values:
     # ============================================================
     # SwimTO Dev — mirrors prod with 1 replica, local ingress only
