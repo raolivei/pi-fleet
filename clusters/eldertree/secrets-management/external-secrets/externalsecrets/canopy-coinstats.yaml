@@ -1,0 +1,24 @@
+# CoinStats read-only API key for canopy (raolivei/canopy#162).
+#
+# Kept apart from canopy-secrets so that until the key exists in Vault only
+# this secret fails to sync; the canopy pods reference it with optional: true.
+# Add it with:
+#   vault kv put secret/canopy/coinstats api-key=<read-only key>
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: canopy-coinstats
+  namespace: canopy
+spec:
+  refreshInterval: 24h
+  secretStoreRef:
+    name: vault
+    kind: ClusterSecretStore
+  target:
+    name: canopy-coinstats
+    creationPolicy: Owner
+  data:
+    - secretKey: api-key
+      remoteRef:
+        key: secret/canopy/coinstats
+        property: api-key
